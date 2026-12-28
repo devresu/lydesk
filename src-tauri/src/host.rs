@@ -1,7 +1,10 @@
-use crate::capture::{enumerate_monitors, is_process_elevated, ScreenCapturer};
+use crate::capture::{
+    enumerate_monitors, is_process_elevated, HighResTimerGuard, ScreenCapturer,
+};
 use crate::clipboard;
 use crate::config::{received_files_dir, AppConfig};
 use crate::input::InputInjector;
+use crate::memory::trim_tree_working_set;
 use crate::upnp::{local_ipv4_addrs, map_port};
 use lydesk_core::discovery::{
     bind_discovery_socket, decode_packet, send_beacon, DiscoveryPacket, PeerRegistry,
@@ -762,8 +765,9 @@ impl HostRuntime {
             allow_clipboard: cfg_snapshot.default_allow_clipboard,
             allow_files: cfg_snapshot.default_allow_files,
         }));
-        let (out_tx, mut out_rx) = mpsc::channel::<Message>(24);
-        let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(2);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
+        let latest_frame: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
+        let frame_notify = Arc::new(Notify::new());
 
         {
             let mut active = self.active_session.lock().await;
@@ -784,13 +788,22 @@ impl HostRuntime {
         }
         self.emit_status().await;
 
+        let force_gdi = cfg_snapshot.capture_mode == "gdi";
+        let adaptive_q = cfg_snapshot.adaptive_quality;
+        let show_cursor = cfg_snapshot.show_remote_cursor;
+        let init_fps = cfg_snapshot.default_fps.clamp(15, 60);
+        let init_cap = cfg_snapshot.resolution_cap;
+        let init_preset = match cfg_snapshot.default_preset.as_str() {
+            "ultra" => QualityPreset::Ultra,
+            "bandwidth" => QualityPreset::Bandwidth,
+            "low_latency" => QualityPreset::LowLatency,
+            _ => QualityPreset::Balanced,
+        };
+        let low_ram_on = cfg_snapshot.low_ram_mode;
+
         // Shared capture control state
         let mon_state = Arc::new(RwLock::new((active_mon_idx, monitors.clone())));
-        let quality_state = Arc::new(RwLock::new((
-            QualityPreset::Balanced,
-            60u8,
-            QualityPreset::Balanced.default_max_width(),
-        )));
+        let quality_state = Arc::new(RwLock::new((init_preset, init_fps, init_cap)));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let last_ack_time = Arc::new(Mutex::new(Instant::now()));
@@ -801,7 +814,8 @@ impl HostRuntime {
         let cap_q = quality_state.clone();
         let cap_kf = force_keyframe.clone();
         let cap_inflight = in_flight.clone();
-        let cap_frame_tx = frame_tx.clone();
+        let cap_latest = latest_frame.clone();
+        let cap_notify = frame_notify.clone();
         let cap_out_tx = out_tx.clone();
         let cap_last_ack = last_ack_time.clone();
         let cap_self = self.clone();
@@ -809,11 +823,15 @@ impl HostRuntime {
         std::thread::Builder::new()
             .name("lydesk-capture".into())
             .spawn(move || {
+                // Lock Windows timer resolution to 1 ms so 60 FPS sleeps stay rock-solid (16.6 ms, not 15.6 ms jitter!)
+                let _timer_guard = HighResTimerGuard::acquire();
                 let initial_mon = monitors[0].clone();
-                let mut capturer = ScreenCapturer::new(initial_mon.clone());
+                let mut capturer = ScreenCapturer::new_with_mode(initial_mon.clone(), force_gdi);
                 let mut active_idx = initial_mon.index;
-                let mut encoder = FrameEncoder::new(QualityPreset::Balanced);
-                let mut last_q = (QualityPreset::Balanced, 60u8, QualityPreset::Balanced.default_max_width());
+                let mut encoder = FrameEncoder::new(init_preset);
+                encoder.set_quality(init_preset, init_cap);
+                encoder.set_adaptive(adaptive_q);
+                let mut last_q = (init_preset, init_fps, init_cap);
                 let mut last_backend = "";
                 let mut next_tick = Instant::now();
 
@@ -861,28 +879,29 @@ impl HostRuntime {
                         let stalled = cap_last_ack
                             .blocking_lock()
                             .elapsed()
-                            > Duration::from_millis(650);
+                            > Duration::from_millis(500);
                         if !stalled {
-                            std::thread::sleep(Duration::from_millis(2));
+                            std::thread::sleep(Duration::from_millis(1));
                             continue;
                         }
-                        // Recover cleanly if an ACK was delayed
                         cap_inflight.store(0, Ordering::Release);
                     }
 
-                    // Capture cursor independently at up to frame cadence
-                    if let Some(cursor) = capturer.capture_cursor() {
-                        let _ = cap_out_tx.try_send(Message::CursorUpdate {
-                            x_norm: cursor.x_norm,
-                            y_norm: cursor.y_norm,
-                            visible: cursor.visible,
-                            shape_id: cursor.shape_id,
-                            shape: cursor.shape,
-                        });
+                    // Capture cursor independently at frame cadence
+                    if show_cursor {
+                        if let Some(cursor) = capturer.capture_cursor() {
+                            let _ = cap_out_tx.try_send(Message::CursorUpdate {
+                                x_norm: cursor.x_norm,
+                                y_norm: cursor.y_norm,
+                                visible: cursor.visible,
+                                shape_id: cursor.shape_id,
+                                shape: cursor.shape,
+                            });
+                        }
                     }
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
-                        (frame_interval.as_millis() as u32).clamp(4, 16)
+                        (frame_interval.as_millis() as u32).clamp(2, 8)
                     } else {
                         0
                     };
@@ -899,10 +918,16 @@ impl HostRuntime {
                                 captured.capture_us,
                             );
                             if let Ok(Some(encoded)) = enc_res {
-                                cap_inflight.fetch_add(1, Ordering::AcqRel);
-                                if cap_frame_tx.blocking_send(Message::VideoFrame(encoded)).is_err() {
-                                    break;
+                                // Single-slot latest-frame mailbox (zero queue bloat, lowest latency!)
+                                {
+                                    let mut slot = cap_latest.blocking_lock();
+                                    let replaced = slot.is_some();
+                                    *slot = Some(Message::VideoFrame(encoded));
+                                    if !replaced {
+                                        cap_inflight.fetch_add(1, Ordering::AcqRel);
+                                    }
                                 }
+                                cap_notify.notify_one();
                             }
                         }
                         Ok(None) => {
@@ -924,16 +949,39 @@ impl HostRuntime {
                         next_tick = now;
                     }
                 }
+                encoder.release_buffers();
+                drop(capturer);
             })
             .ok();
 
-        // Spawn writer task (control messages prioritized over video frames!)
+        // Spawn writer task (control messages prioritized over latest video frame!)
         let wr_stop = disconnect.clone();
+        let wr_latest = latest_frame.clone();
+        let wr_notify = frame_notify.clone();
         let writer_task = tokio::spawn(async move {
             loop {
                 if wr_stop.load(Ordering::Relaxed) {
                     break;
                 }
+                // Check control queue first
+                if let Ok(msg) = out_rx.try_recv() {
+                    let is_disc = matches!(msg, Message::Disconnect { .. });
+                    if writer.send(&msg).await.is_err() || is_disc {
+                        wr_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    continue;
+                }
+                // Then pop latest frame if present
+                let pending = wr_latest.lock().await.take();
+                if let Some(frame_msg) = pending {
+                    if writer.send(&frame_msg).await.is_err() {
+                        wr_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    continue;
+                }
+                // Otherwise wait for either a control message or a fresh frame
                 tokio::select! {
                     biased;
                     maybe_ctrl = out_rx.recv() => {
@@ -948,17 +996,7 @@ impl HostRuntime {
                             None => break,
                         }
                     }
-                    maybe_frame = frame_rx.recv() => {
-                        match maybe_frame {
-                            Some(msg) => {
-                                if writer.send(&msg).await.is_err() {
-                                    wr_stop.store(true, Ordering::SeqCst);
-                                    break;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
+                    _ = wr_notify.notified() => {}
                 }
             }
         });
@@ -1178,6 +1216,9 @@ impl HostRuntime {
         {
             let mut active = self.active_session.lock().await;
             *active = None;
+        }
+        if low_ram_on {
+            tokio::task::spawn_blocking(trim_tree_working_set);
         }
         self.emit_status().await;
         info!("Host session with {peer} ended");

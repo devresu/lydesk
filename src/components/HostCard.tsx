@@ -1,4 +1,4 @@
-import { Check, Copy, Lock, RefreshCw, Shield, Wifi } from "lucide-react";
+import { Check, Copy, Link2, Lock, RefreshCw, Shield, Wifi } from "lucide-react";
 import { useState } from "react";
 import type { HostStatus, PublicConfig } from "../types";
 
@@ -7,7 +7,7 @@ interface Props {
   config: PublicConfig;
   onRotate: () => Promise<void>;
   onToggleApproval: (next: boolean) => Promise<void>;
-  onOpenSettings: () => void;
+  onOpenSecurity: () => void;
   onCopy: (text: string, label: string) => void;
 }
 
@@ -16,10 +16,11 @@ export function HostCard({
   config,
   onRotate,
   onToggleApproval,
-  onOpenSettings,
+  onOpenSecurity,
   onCopy,
 }: Props) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [rotating, setRotating] = useState(false);
 
   const code = status?.code ?? "-----";
@@ -28,22 +29,23 @@ export function HostCard({
   const directEndpoint = status?.port ? `${primaryIp}:${status.port}` : "Starting…";
   const inviteString = status?.port ? `${code}@${directEndpoint}` : code;
 
-  const statusText = (() => {
-    if (!status) return "Starting server…";
-    if (status.error) return "Server error";
-    if (status.active_session) return "Session live";
-    if (status.relay_status === "online") return "LAN + Relay ready";
-    if (status.relay_status === "connecting") return "Connecting relay…";
-    if (status.running) return "Ready · LAN";
-    return "Offline";
+  const badgeText = (() => {
+    if (!status?.running) return "STARTING";
+    if (status.error) return "ERROR";
+    if (status.relay_status === "online") return `PORT ${status.port} · RELAY`;
+    return `PORT ${status.port} · LAN`;
   })();
 
-  const isLive = Boolean(status?.running && !status?.error);
-
-  async function handleCopyCode() {
-    onCopy(code, "Code copied");
+  function handleCopyCode() {
+    onCopy(code, "Session code copied");
     setCopiedCode(true);
     window.setTimeout(() => setCopiedCode(false), 1400);
+  }
+
+  function handleCopyInvite() {
+    onCopy(inviteString, "Direct invite copied");
+    setCopiedInvite(true);
+    window.setTimeout(() => setCopiedInvite(false), 1400);
   }
 
   async function handleRotate() {
@@ -51,123 +53,120 @@ export function HostCard({
     try {
       await onRotate();
     } finally {
-      window.setTimeout(() => setRotating(false), 260);
+      window.setTimeout(() => setRotating(false), 280);
     }
   }
 
   return (
     <section className="card">
       <div className="card-head">
-        <span className="card-eyebrow">This Desk</span>
-        <span className="status-pill" title={status?.relay_status?.startsWith("error:") ? status.relay_status : undefined}>
-          <span className={`status-dot ${isLive ? "live" : ""}`} />
-          {statusText}
-        </span>
+        <div>
+          <span className="card-eyebrow">This Desk</span>
+          <p className="card-desc">Share this code to let someone connect</p>
+        </div>
+        <span className="micro-badge">{badgeText}</span>
       </div>
 
       <div className="code-stage">
-        <div className="code-row">
+        <button
+          type="button"
+          className="code-digits"
+          onClick={handleCopyCode}
+          title="Click to copy your 5-character code"
+          disabled={!status?.running}
+        >
+          {chars.map((ch, idx) => (
+            <span key={`${idx}-${ch}`} className="code-char">
+              {ch}
+            </span>
+          ))}
+        </button>
+
+        <div className="code-toolbar">
           <button
             type="button"
-            className="code-digits"
+            className="btn-chip primary-chip"
             onClick={handleCopyCode}
-            title="Click to copy your 5-character session code"
             disabled={!status?.running}
           >
-            {chars.map((ch, idx) => (
-              <span key={`${idx}-${ch}`} className="code-char">
-                {ch}
-              </span>
-            ))}
+            {copiedCode ? <Check size={13} /> : <Copy size={13} />}
+            {copiedCode ? "Copied" : "Copy code"}
           </button>
-
-          <div className="code-actions">
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={handleCopyCode}
-              title="Copy code"
-              disabled={!status?.running}
-            >
-              {copiedCode ? <Check size={15} /> : <Copy size={15} />}
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={handleRotate}
-              title="Generate a new code"
-              disabled={!status?.running || rotating}
-            >
-              <RefreshCw
-                size={15}
-                style={{
-                  transform: rotating ? "rotate(180deg)" : "none",
-                  transition: "transform 0.28s ease",
-                }}
-              />
-            </button>
-          </div>
+          <button
+            type="button"
+            className="btn-chip"
+            onClick={handleCopyInvite}
+            disabled={!status?.running}
+            title="Copy CODE@IP:PORT for VPN or direct IP"
+          >
+            {copiedInvite ? <Check size={13} /> : <Link2 size={13} />}
+            {copiedInvite ? "Copied" : "Copy invite"}
+          </button>
+          <button
+            type="button"
+            className="btn-chip icon-only"
+            onClick={handleRotate}
+            disabled={!status?.running || rotating}
+            title="Generate a new code"
+          >
+            <RefreshCw
+              size={13}
+              style={{
+                transform: rotating ? "rotate(180deg)" : "none",
+                transition: "transform 0.28s var(--ease)",
+              }}
+            />
+          </button>
         </div>
 
-        <div className="endpoint-line">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+        <div className="endpoint-strip">
+          <span className="endpoint-text">
             <Wifi size={12} />
             {directEndpoint}
           </span>
-          <button
-            type="button"
-            className="endpoint-btn"
-            onClick={() => onCopy(inviteString, "Direct address copied")}
-            disabled={!status?.running}
-            title="Copy CODE@IP:PORT for VPN or direct connections"
-          >
-            <Copy size={11} />
-            Copy invite
-          </button>
+          <span className="endpoint-tag">
+            {status?.upnp_external_ip ? "UPnP WAN" : "Local IP"}
+          </span>
         </div>
       </div>
 
-      {status?.error && (
-        <div className="empty-hint" style={{ borderStyle: "solid", color: "var(--fg)" }}>
-          {status.error}
-        </div>
-      )}
-
+      {status?.error && <div className="inline-alert">{status.error}</div>}
       {status?.relay_status?.startsWith("error:") && (
-        <div className="empty-hint" style={{ fontSize: 11.5 }}>
-          Relay: {status.relay_status.replace("error:", "").trim()}
+        <div className="inline-alert muted">
+          Relay offline: {status.relay_status.replace("error:", "").trim()}
         </div>
       )}
 
-      <div>
-        <div className="toggle-row" style={{ borderTop: "none", paddingTop: 0 }}>
+      <div className="card-rows">
+        <div className="setting-row compact">
           <div>
             <strong>Ask before connecting</strong>
-            <small>Require manual approval for incoming sessions</small>
+            <small>Approve incoming peers before streaming begins</small>
           </div>
           <button
             type="button"
+            role="switch"
+            aria-checked={config.require_approval}
             className={`switch ${config.require_approval ? "on" : ""}`}
-            onClick={() => onToggleApproval(!config.require_approval)}
-            aria-label="Ask before connecting"
+            onClick={() => void onToggleApproval(!config.require_approval)}
           />
         </div>
 
-        <div className="toggle-row">
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+        <div className="setting-row compact">
+          <div className="row-with-icon">
             {config.has_passcode ? <Lock size={14} /> : <Shield size={14} />}
             <div>
               <strong>
-                {config.has_passcode ? "Passcode enabled" : "Code-only access"}
+                {config.has_passcode ? "Passcode protection on" : "Code-only access"}
               </strong>
               <small>
                 {status?.elevated
-                  ? "Running elevated · full UAC control"
-                  : "Standard privileges · configure in Settings"}
+                  ? "Elevated · full UAC control enabled"
+                  : "Standard privileges · configure in Security"}
               </small>
             </div>
           </div>
-          <button type="button" className="btn-ghost" onClick={onOpenSettings}>
+          <button type="button" className="btn-ghost sm" onClick={onOpenSecurity}>
             Security
           </button>
         </div>

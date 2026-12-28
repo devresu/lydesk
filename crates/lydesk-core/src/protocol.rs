@@ -31,6 +31,7 @@ pub enum QualityPreset {
     Ultra = 0,
     Balanced = 1,
     Bandwidth = 2,
+    LowLatency = 3,
 }
 
 impl QualityPreset {
@@ -39,6 +40,7 @@ impl QualityPreset {
             0 => Ok(Self::Ultra),
             1 => Ok(Self::Balanced),
             2 => Ok(Self::Bandwidth),
+            3 => Ok(Self::LowLatency),
             _ => Err(ProtocolError::InvalidValue("QualityPreset", v)),
         }
     }
@@ -46,8 +48,9 @@ impl QualityPreset {
     pub fn jpeg_quality(self) -> u8 {
         match self {
             Self::Ultra => 86,
-            Self::Balanced => 72,
+            Self::Balanced => 74,
             Self::Bandwidth => 52,
+            Self::LowLatency => 64,
         }
     }
 
@@ -56,14 +59,16 @@ impl QualityPreset {
             Self::Ultra => 60,
             Self::Balanced => 60,
             Self::Bandwidth => 30,
+            Self::LowLatency => 60,
         }
     }
 
     pub fn default_max_width(self) -> u16 {
         match self {
-            Self::Ultra => 0,      // native resolution
+            Self::Ultra => 0,
             Self::Balanced => 1920,
             Self::Bandwidth => 1280,
+            Self::LowLatency => 1600,
         }
     }
 }

@@ -14,10 +14,18 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { domKeyToWinVk, RemoteCursorState, StreamClient } from "../lib/streamClient";
-import type { FileTransferProgress, ViewerSession, ViewerStats } from "../types";
+import type {
+  FileTransferProgress,
+  StreamPreset,
+  ViewerSession,
+  ViewerStats,
+} from "../types";
 
 interface Props {
   session: ViewerSession;
+  defaultPreset: StreamPreset;
+  defaultFps: 30 | 60;
+  defaultCap: 0 | 1920 | 1600 | 1280 | 960;
   streamPort: number;
   streamToken: string;
   stats: ViewerStats | null;
@@ -27,6 +35,9 @@ interface Props {
 
 export function ViewerSessionView({
   session,
+  defaultPreset,
+  defaultFps,
+  defaultCap,
   streamPort,
   streamToken,
   stats,
@@ -38,7 +49,7 @@ export function ViewerSessionView({
   const streamRef = useRef<StreamClient | null>(null);
 
   const [fitMode, setFitMode] = useState<"fit" | "actual">("fit");
-  const [preset, setPreset] = useState<"ultra" | "balanced" | "bandwidth">("balanced");
+  const [preset, setPreset] = useState<StreamPreset>(defaultPreset);
   const [dockVisible, setDockVisible] = useState(true);
   const [dockPinned, setDockPinned] = useState(false);
   const [showStats, setShowStats] = useState(true);
@@ -189,14 +200,16 @@ export function ViewerSessionView({
     }
   }
 
-  async function handleQualityChange(next: "ultra" | "balanced" | "bandwidth") {
+  async function handleQualityChange(next: StreamPreset) {
     setPreset(next);
     const cfg =
       next === "ultra"
         ? { preset: "ultra", targetFps: 60, maxWidth: 0 }
+        : next === "low_latency"
+        ? { preset: "low_latency", targetFps: 60, maxWidth: Math.min(defaultCap || 1600, 1600) }
         : next === "bandwidth"
         ? { preset: "bandwidth", targetFps: 30, maxWidth: 1280 }
-        : { preset: "balanced", targetFps: 60, maxWidth: 1920 };
+        : { preset: "balanced", targetFps: defaultFps, maxWidth: defaultCap || 1920 };
     await invoke("set_quality", cfg);
   }
 
@@ -296,14 +309,13 @@ export function ViewerSessionView({
         <select
           className="dock-select"
           value={preset}
-          onChange={(e) =>
-            void handleQualityChange(e.target.value as "ultra" | "balanced" | "bandwidth")
-          }
+          onChange={(e) => void handleQualityChange(e.target.value as StreamPreset)}
           title="Stream quality"
         >
-          <option value="ultra">Ultra · 60 FPS</option>
+          <option value="low_latency">Fast · Low Latency</option>
           <option value="balanced">Balanced · 60</option>
-          <option value="bandwidth">Low Bandwidth</option>
+          <option value="ultra">Ultra · Native</option>
+          <option value="bandwidth">Saver · 30</option>
         </select>
 
         <button
@@ -486,11 +498,11 @@ export function ViewerSessionView({
             {stats.encode_ms.toFixed(1)} ms
           </div>
           <div>
-            <span>RES</span>
-            {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`}
+            <span>DEC</span>
+            {stats.decode_ms.toFixed(1)} ms
           </div>
           <div style={{ gridColumn: "1 / -1", color: "#a1a1aa", fontSize: 10.5 }}>
-            {stats.transport_mode} · {stats.codec_name}
+            {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`} · {stats.transport_mode} · {stats.codec_name}
             {!session.allow_control ? " · View Only" : ""}
             {session.elevated_warning ? " · Host non-admin" : ""}
           </div>

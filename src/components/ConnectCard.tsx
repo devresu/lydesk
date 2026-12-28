@@ -1,4 +1,4 @@
-import { ArrowRight, Clock, Monitor, SlidersHorizontal, Trash2 } from "lucide-react";
+import { ArrowRight, Clock, Lock, Monitor, SlidersHorizontal, Trash2 } from "lucide-react";
 import { FormEvent, useState } from "react";
 import type { DiscoveredPeer, RecentConnection, ViewerSession } from "../types";
 
@@ -16,11 +16,11 @@ interface Props {
   onRemoveRecent: (target: string) => Promise<void>;
 }
 
-const PHASE_TEXT: Record<string, string> = {
-  discovering: "Resolving peer on LAN / relay…",
-  handshaking: "Negotiating encrypted X25519 session…",
-  awaiting_approval: "Waiting for host approval…",
-};
+const STEPS = [
+  { key: "discovering", label: "Resolve" },
+  { key: "handshaking", label: "Encrypt" },
+  { key: "awaiting_approval", label: "Approve" },
+] as const;
 
 export function ConnectCard({
   viewer,
@@ -40,6 +40,8 @@ export function ConnectCard({
     viewer?.state === "handshaking" ||
     viewer?.state === "awaiting_approval";
 
+  const activeStepIdx = STEPS.findIndex((s) => s.key === viewer?.state);
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const trimmed = address.trim();
@@ -48,7 +50,6 @@ export function ConnectCard({
   }
 
   function handleAddressChange(val: string) {
-    // Auto-uppercase short pure code entries (no dots/colons/@)
     if (!val.includes(".") && !val.includes(":") && !val.includes("@")) {
       setAddress(val.toUpperCase());
     } else {
@@ -59,14 +60,17 @@ export function ConnectCard({
   return (
     <section className="card">
       <div className="card-head">
-        <span className="card-eyebrow">Remote Desk</span>
+        <div>
+          <span className="card-eyebrow">Remote Desk</span>
+          <p className="card-desc">Enter a 5-character code or direct address</p>
+        </div>
         <button
           type="button"
-          className="endpoint-btn"
+          className={`btn-chip ${showOpts ? "active-chip" : ""}`}
           onClick={() => setShowOpts((v) => !v)}
         >
           <SlidersHorizontal size={12} />
-          {showOpts ? "Hide options" : "Options"}
+          Options
         </button>
       </div>
 
@@ -75,7 +79,7 @@ export function ConnectCard({
           <input
             type="text"
             className="address-input"
-            placeholder="5-char code or CODE@IP:PORT"
+            placeholder="K7M4X or CODE@IP:PORT"
             value={address}
             onChange={(e) => handleAddressChange(e.target.value)}
             autoCorrect="off"
@@ -84,23 +88,23 @@ export function ConnectCard({
             disabled={isConnecting}
           />
           {isConnecting ? (
-            <button type="button" className="btn-ghost" onClick={onCancel}>
+            <button type="button" className="btn-ghost sm" onClick={onCancel}>
               Cancel
             </button>
           ) : (
             <button
               type="submit"
-              className="btn-primary"
+              className="btn-primary connect-btn"
               disabled={!address.trim()}
             >
               Connect
-              <ArrowRight size={15} />
+              <ArrowRight size={14} className="arrow-nudge" />
             </button>
           )}
         </div>
 
         {showOpts && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="options-drawer">
             <input
               type="password"
               className="text-input"
@@ -109,51 +113,70 @@ export function ConnectCard({
               onChange={(e) => setPasscode(e.target.value)}
               disabled={isConnecting}
             />
-            <div className="inline-opts">
-              <label className="check-label">
-                <input
-                  type="checkbox"
-                  checked={viewOnly}
-                  onChange={(e) => setViewOnly(e.target.checked)}
-                  disabled={isConnecting}
-                />
-                Request view-only session
-              </label>
+            <div className="setting-row compact" style={{ borderTop: "none", padding: "2px 0 0" }}>
+              <div>
+                <strong>View-only session</strong>
+                <small>Stream the screen without sending mouse or keyboard input</small>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={viewOnly}
+                className={`switch ${viewOnly ? "on" : ""}`}
+                onClick={() => setViewOnly((v) => !v)}
+                disabled={isConnecting}
+              />
             </div>
           </div>
         )}
       </form>
 
-      {isConnecting && viewer && (
-        <div className="connecting-strip">
+      {isConnecting && (
+        <div className="connect-progress">
           <span className="spinner" />
-          <span>{PHASE_TEXT[viewer.state] ?? "Connecting…"}</span>
+          <div className="step-dots">
+            {STEPS.map((st, idx) => (
+              <span
+                key={st.key}
+                className={`step-pill ${
+                  idx === activeStepIdx ? "current" : idx < activeStepIdx ? "done" : ""
+                }`}
+              >
+                {st.label}
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
       <div className="list-section">
-        <span className="list-label">Nearby on LAN</span>
+        <div className="list-head">
+          <span className="list-label">Nearby on LAN</span>
+          <span className="list-count">{nearbyPeers.length}</span>
+        </div>
         {nearbyPeers.length === 0 ? (
           <div className="empty-hint">
-            No other LyDesk hosts detected on this network yet. Enter a 5-character code above to connect.
+            Listening for LyDesk peers on this network. Same-Wi-Fi devices appear here automatically.
           </div>
         ) : (
           <div className="peer-list">
             {nearbyPeers.map((peer) => (
               <div key={peer.code} className="peer-item">
+                <div className="peer-icon">
+                  <Monitor size={14} />
+                </div>
                 <div className="peer-meta">
-                  <span className="peer-name" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Monitor size={13} />
+                  <span className="peer-name">
                     {peer.name}
+                    {peer.requires_passcode && <Lock size={11} style={{ opacity: 0.65 }} />}
                   </span>
                   <span className="peer-sub">
                     {peer.code} · {peer.addr}:{peer.port}
-                    {peer.requires_passcode ? " · locked" : ""}
                   </span>
                 </div>
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="btn-ghost sm"
                   onClick={() => {
                     setAddress(peer.code);
                     if (peer.requires_passcode) {
@@ -174,24 +197,32 @@ export function ConnectCard({
 
       {recents.length > 0 && (
         <div className="list-section">
-          <span className="list-label">Recent</span>
+          <div className="list-head">
+            <span className="list-label">Recent</span>
+            <span className="list-count">{Math.min(recents.length, 3)}</span>
+          </div>
           <div className="peer-list">
-            {recents.slice(0, 4).map((r) => (
+            {recents.slice(0, 3).map((r) => (
               <div key={r.target} className="peer-item">
+                <div className="peer-icon muted">
+                  <Clock size={13} />
+                </div>
                 <div className="peer-meta">
-                  <span className="peer-name" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Clock size={12} />
-                    {r.label || r.target}
-                  </span>
+                  <span className="peer-name">{r.label || r.target}</span>
                   <span className="peer-sub">{r.target}</span>
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div className="peer-actions">
                   <button
                     type="button"
-                    className="btn-ghost"
+                    className="btn-ghost sm"
                     onClick={() => {
                       setAddress(r.target);
-                      void onConnect(r.target, passcode || undefined, r.code ?? undefined, viewOnly);
+                      void onConnect(
+                        r.target,
+                        passcode || undefined,
+                        r.code ?? undefined,
+                        viewOnly
+                      );
                     }}
                     disabled={isConnecting}
                   >
@@ -199,10 +230,9 @@ export function ConnectCard({
                   </button>
                   <button
                     type="button"
-                    className="icon-btn"
-                    style={{ height: 36, minWidth: 36 }}
-                    onClick={() => onRemoveRecent(r.target)}
-                    title="Remove from history"
+                    className="icon-btn sm"
+                    onClick={() => void onRemoveRecent(r.target)}
+                    title="Remove"
                   >
                     <Trash2 size={13} />
                   </button>

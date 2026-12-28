@@ -1,19 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Moon, Settings, Sun, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ActiveHostBar } from "./components/ActiveHostBar";
 import { ConnectCard } from "./components/ConnectCard";
 import { HostCard } from "./components/HostCard";
 import { IncomingModal } from "./components/IncomingModal";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, SettingsTab } from "./components/SettingsModal";
 import { StartupVfx } from "./components/StartupVfx";
+import { TitleBar } from "./components/TitleBar";
 import { ViewerSessionView } from "./components/ViewerSession";
 import type {
   BootstrapDto,
   DiscoveredPeer,
   FileTransferProgress,
   HostStatus,
+  MemoryStats,
   PublicConfig,
   SettingsPatch,
   ViewerSession,
@@ -33,18 +35,26 @@ const DEFAULT_CONFIG: PublicConfig = {
   enable_upnp: false,
   theme: "dark",
   reduced_motion: false,
+  default_preset: "low_latency",
+  default_fps: 60,
+  resolution_cap: 1600,
+  capture_mode: "auto",
+  low_ram_mode: true,
+  adaptive_quality: true,
+  show_remote_cursor: true,
   recent_connections: [],
 };
 
 export default function App() {
   const [config, setConfig] = useState<PublicConfig>(DEFAULT_CONFIG);
   const [hostStatus, setHostStatus] = useState<HostStatus | null>(null);
+  const [memory, setMemory] = useState<MemoryStats | null>(null);
   const [streamInfo, setStreamInfo] = useState<{ port: number; token: string } | null>(null);
   const [nearbyPeers, setNearbyPeers] = useState<DiscoveredPeer[]>([]);
   const [viewer, setViewer] = useState<ViewerSession | null>(null);
   const [stats, setStats] = useState<ViewerStats | null>(null);
   const [fileProgress, setFileProgress] = useState<FileTransferProgress | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [showVfx, setShowVfx] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -53,8 +63,27 @@ export default function App() {
     setToast(msg);
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
-    }, 2000);
+    }, 1800);
   }, []);
+
+  const refreshMemory = useCallback(async () => {
+    try {
+      const m = await invoke<MemoryStats>("get_memory_stats");
+      setMemory(m);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const trimMemory = useCallback(async () => {
+    try {
+      const m = await invoke<MemoryStats>("trim_memory");
+      setMemory(m);
+      pushToast(`Trimmed to ${m.total_ws_mb.toFixed(0)} MB working set`);
+    } catch (e) {
+      pushToast(`Trim failed: ${String(e)}`);
+    }
+  }, [pushToast]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", config.theme);
@@ -72,6 +101,7 @@ export default function App() {
         setHostStatus(boot.host_status);
         setStreamInfo({ port: boot.stream_port, token: boot.stream_token });
         setNearbyPeers(boot.nearby_peers);
+        void refreshMemory();
       } catch (e) {
         if (mounted) setBannerError(`Failed to initialize LyDesk: ${String(e)}`);
       }
@@ -106,22 +136,23 @@ export default function App() {
       unlisteners.push(u1, u2, u3, u4, u5);
     })();
 
-    // Refresh LAN peer discovery list every 2.5s
-    const peerTimer = window.setInterval(async () => {
+    const pollTimer = window.setInterval(async () => {
       try {
         const peers = await invoke<DiscoveredPeer[]>("get_nearby_peers");
         if (mounted) setNearbyPeers(peers);
+        const m = await invoke<MemoryStats>("get_memory_stats");
+        if (mounted) setMemory(m);
       } catch {
         // ignore transient errors
       }
-    }, 2500);
+    }, 3000);
 
     return () => {
       mounted = false;
-      window.clearInterval(peerTimer);
+      window.clearInterval(pollTimer);
       for (const fn of unlisteners) fn();
     };
-  }, [pushToast]);
+  }, [pushToast, refreshMemory]);
 
   const handleCopy = useCallback(
     async (text: string, label: string) => {
@@ -172,7 +203,6 @@ export default function App() {
           directCodeFallback: directCodeFallback ?? null,
           viewOnly,
         });
-        // Refresh recents after connect
         const boot = await invoke<BootstrapDto>("get_bootstrap");
         setConfig(boot.config);
       } catch (e) {
@@ -186,7 +216,8 @@ export default function App() {
     await invoke("disconnect_remote");
     setViewer(null);
     setStats(null);
-  }, []);
+    window.setTimeout(() => void refreshMemory(), 250);
+  }, [refreshMemory]);
 
   const handleRespondApproval = useCallback(
     async (requestId: number, accept: boolean, allowControl: boolean) => {
@@ -201,6 +232,9 @@ export default function App() {
   }, []);
 
   const activeSession = hostStatus?.active_session ?? null;
+  const memLabel = memory
+    ? `RAM ${memory.total_private_mb.toFixed(0)} / ${memory.budget_mb.toFixed(0)} MB`
+    : "RAM —";
 
   return (
     <div className="app-shell">
@@ -212,6 +246,14 @@ export default function App() {
           onDone={() => setShowVfx(false)}
         />
       )}
+
+      <TitleBar
+        deviceName={config.device_name}
+        hostStatus={hostStatus}
+        theme={config.theme}
+        onToggleTheme={() => void handleToggleTheme()}
+        onOpenSettings={() => setSettingsTab("general")}
+      />
 
       {activeSession && (
         <ActiveHostBar
@@ -234,69 +276,20 @@ export default function App() {
         />
       )}
 
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark">
-            <svg width="26" height="26" viewBox="0 0 76 76" fill="none">
-              <rect
-                x="26"
-                y="14"
-                width="38"
-                height="32"
-                rx="7"
-                stroke="currentColor"
-                strokeOpacity="0.45"
-                strokeWidth="5"
-              />
-              <rect
-                x="12"
-                y="30"
-                width="38"
-                height="32"
-                rx="7"
-                stroke="currentColor"
-                strokeWidth="5"
-                fill="var(--bg)"
-              />
-              <circle cx="38" cy="38" r="4" fill="currentColor" />
-            </svg>
-          </div>
-          <span className="brand-name">LyDesk</span>
-          <span className="brand-tag">P2P · 60FPS</span>
-        </div>
-
-        <div className="topbar-actions">
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--fg-subtle)", marginRight: 6 }}>
-            {config.device_name}
-          </span>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => void handleToggleTheme()}
-            title="Toggle dark/light monochrome theme"
-          >
-            {config.theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setShowSettings(true)}
-            title="Settings"
-          >
-            <Settings size={15} />
-            Settings
-          </button>
-        </div>
-      </header>
-
       <main className="main-content">
         <div className="hero-header">
           <div>
             <h1 className="hero-title">Direct remote desktop.</h1>
             <p className="hero-sub">
-              Share your 5-character code or enter a peer&apos;s address for encrypted 60 FPS control.
+              End-to-end encrypted 60 FPS screen sharing with instant 5-character codes.
             </p>
           </div>
+          <span className="hero-badge">
+            {config.default_preset === "low_latency"
+              ? "LOW LATENCY"
+              : config.default_preset.toUpperCase()}{" "}
+            · {config.default_fps} FPS
+          </span>
         </div>
 
         {bannerError && (
@@ -304,9 +297,9 @@ export default function App() {
             <span>{bannerError}</span>
             <button
               type="button"
-              className="icon-btn"
-              style={{ height: 28, minWidth: 28 }}
+              className="icon-btn sm"
               onClick={() => setBannerError(null)}
+              aria-label="Dismiss"
             >
               <X size={13} />
             </button>
@@ -319,7 +312,7 @@ export default function App() {
             config={config}
             onRotate={handleRotate}
             onToggleApproval={(next) => handleSaveSettings({ require_approval: next })}
-            onOpenSettings={() => setShowSettings(true)}
+            onOpenSecurity={() => setSettingsTab("security")}
             onCopy={handleCopy}
           />
           <ConnectCard
@@ -335,7 +328,18 @@ export default function App() {
 
       <footer className="app-footer">
         <span>E2EE · X25519 + ChaCha20-Poly1305</span>
-        <span>DXGI / GDI · LYD1 Hybrid (LZ4 + JPEG) · v1.0.0</span>
+        <div className="footer-right">
+          <button
+            type="button"
+            className="footer-mem-btn"
+            onClick={() => setSettingsTab("performance")}
+            title="View memory usage & performance settings"
+          >
+            {memLabel}
+          </button>
+          <span className="footer-dot">·</span>
+          <span>LYD1 Hybrid · v1.1.0</span>
+        </div>
       </footer>
 
       {hostStatus?.pending_request && (
@@ -345,18 +349,25 @@ export default function App() {
         />
       )}
 
-      {showSettings && (
+      {settingsTab && (
         <SettingsModal
           config={config}
           hostStatus={hostStatus}
+          memory={memory}
+          initialTab={settingsTab}
           onSave={handleSaveSettings}
-          onClose={() => setShowSettings(false)}
+          onRefreshMemory={refreshMemory}
+          onTrimMemory={trimMemory}
+          onClose={() => setSettingsTab(null)}
         />
       )}
 
       {viewer?.state === "connected" && streamInfo && (
         <ViewerSessionView
           session={viewer}
+          defaultPreset={config.default_preset}
+          defaultFps={config.default_fps}
+          defaultCap={config.resolution_cap}
           streamPort={streamInfo.port}
           streamToken={streamInfo.token}
           stats={stats}

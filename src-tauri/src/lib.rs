@@ -6,12 +6,14 @@ mod input;
 #[cfg(test)]
 mod integration_tests;
 mod local_stream;
+mod memory;
 mod upnp;
 mod viewer;
 
 use config::{received_files_dir, AppConfig, PublicConfig};
 use host::{ApprovalDecision, HostRuntime, HostStatusDto};
 use local_stream::LocalStreamServer;
+use memory::{query_memory_stats, trim_tree_working_set, MemoryStatsDto};
 use lydesk_core::discovery::{DiscoveredPeer, PeerRegistry};
 use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
 use lydesk_core::DEFAULT_RELAY_PORT;
@@ -50,6 +52,13 @@ struct SettingsPatch {
     enable_upnp: Option<bool>,
     theme: Option<String>,
     reduced_motion: Option<bool>,
+    default_preset: Option<String>,
+    default_fps: Option<u8>,
+    resolution_cap: Option<u16>,
+    capture_mode: Option<String>,
+    low_ram_mode: Option<bool>,
+    adaptive_quality: Option<bool>,
+    show_remote_cursor: Option<bool>,
     /// `Some("")` clears the passcode, `Some("pw")` sets it, `None` leaves unchanged.
     passcode: Option<String>,
 }
@@ -169,6 +178,35 @@ async fn save_settings(
         }
         if let Some(v) = patch.reduced_motion {
             cfg.reduced_motion = v;
+        }
+        if let Some(v) = patch.default_preset {
+            if matches!(v.as_str(), "ultra" | "balanced" | "low_latency" | "bandwidth") {
+                cfg.default_preset = v;
+            }
+        }
+        if let Some(v) = patch.default_fps {
+            if matches!(v, 30 | 60) {
+                cfg.default_fps = v;
+            }
+        }
+        if let Some(v) = patch.resolution_cap {
+            if matches!(v, 0 | 1920 | 1600 | 1280 | 960) {
+                cfg.resolution_cap = v;
+            }
+        }
+        if let Some(v) = patch.capture_mode {
+            if matches!(v.as_str(), "auto" | "gdi") {
+                cfg.capture_mode = v;
+            }
+        }
+        if let Some(v) = patch.low_ram_mode {
+            cfg.low_ram_mode = v;
+        }
+        if let Some(v) = patch.adaptive_quality {
+            cfg.adaptive_quality = v;
+        }
+        if let Some(v) = patch.show_remote_cursor {
+            cfg.show_remote_cursor = v;
         }
         if let Some(pw) = patch.passcode {
             if pw.trim().is_empty() {
@@ -320,6 +358,24 @@ async fn send_file(state: State<'_, AppState>, file_path: String) -> Result<(), 
 }
 
 #[tauri::command]
+async fn get_memory_stats() -> Result<MemoryStatsDto, String> {
+    tokio::task::spawn_blocking(query_memory_stats)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trim_memory() -> Result<MemoryStatsDto, String> {
+    tokio::task::spawn_blocking(|| {
+        trim_tree_working_set();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        query_memory_stats()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn open_received_folder() -> Result<(), String> {
     let dir = received_files_dir();
     #[cfg(windows)]
@@ -359,9 +415,19 @@ pub fn run() {
             let auto_start = tauri::async_runtime::block_on(async {
                 config.read().await.auto_start_host
             });
+            let low_ram = tauri::async_runtime::block_on(async {
+                config.read().await.low_ram_mode
+            });
             if auto_start {
                 tauri::async_runtime::spawn(async move {
                     host_boot.start().await;
+                });
+            }
+            if low_ram {
+                // Gently trim startup working set after initial UI paint
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = tokio::task::spawn_blocking(trim_tree_working_set).await;
                 });
             }
 
@@ -390,6 +456,8 @@ pub fn run() {
             request_keyframe,
             send_shortcut,
             send_file,
+            get_memory_stats,
+            trim_memory,
             open_received_folder,
         ])
         .run(tauri::generate_context!())

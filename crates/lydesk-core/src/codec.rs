@@ -43,6 +43,7 @@ pub struct FrameEncoder {
     preset: QualityPreset,
     max_width: u16,
     last_jpeg_quality: u8,
+    adaptive: bool,
 }
 
 impl FrameEncoder {
@@ -57,6 +58,7 @@ impl FrameEncoder {
             preset,
             max_width: preset.default_max_width(),
             last_jpeg_quality: preset.jpeg_quality(),
+            adaptive: true,
         }
     }
 
@@ -66,10 +68,27 @@ impl FrameEncoder {
         self.last_jpeg_quality = preset.jpeg_quality();
     }
 
+    pub fn set_adaptive(&mut self, adaptive: bool) {
+        self.adaptive = adaptive;
+        if !adaptive {
+            self.last_jpeg_quality = self.preset.jpeg_quality();
+        }
+    }
+
     pub fn force_reset(&mut self) {
         self.prev_w = 0;
         self.prev_h = 0;
         self.prev_bgra.clear();
+    }
+
+    /// Releases scratch buffers immediately when a session ends to minimize RAM.
+    #[allow(dead_code)]
+    pub fn release_buffers(&mut self) {
+        self.prev_bgra = Vec::new();
+        self.scaled_bgra = Vec::new();
+        self.rgb_scratch = Vec::new();
+        self.prev_w = 0;
+        self.prev_h = 0;
     }
 
     /// Computes output dimensions preserving aspect ratio with even sizes for clean chroma.
@@ -180,14 +199,20 @@ impl FrameEncoder {
         }
 
         let jpeg_q = self.last_jpeg_quality;
-        // Decide whether full-frame JPEG is faster (heavy motion / video / initial complex desktop).
+        // Decide whether full-frame JPEG is faster (heavy motion / video / low-latency preset).
         let dirty_ratio = dirty_tiles.len() as f32 / total_tiles.max(1) as f32;
-        let payload = if dirty_ratio > 0.55 && sample_is_photographic(current, dw, dh) {
+        let full_jpeg_thresh = if self.preset == QualityPreset::LowLatency {
+            0.38
+        } else {
+            0.55
+        };
+        let payload = if dirty_ratio > full_jpeg_thresh && sample_is_photographic(current, dw, dh) {
             let jpeg = encode_full_bgra_jpeg(current, dw, dh, jpeg_q, &mut self.rgb_scratch)?;
             FramePayload::FullJpeg(jpeg)
         } else {
-            let fast_tile_mode = dirty_tiles.len() >= 16;
-            let encoded: Result<Vec<EncodedTile>, CodecError> = if dirty_tiles.len() >= 8 {
+            let fast_tile_mode =
+                dirty_tiles.len() >= 12 || self.preset == QualityPreset::LowLatency;
+            let encoded: Result<Vec<EncodedTile>, CodecError> = if dirty_tiles.len() >= 6 {
                 dirty_tiles
                     .par_iter()
                     .map(|&(x, y, w, h)| {
@@ -228,6 +253,21 @@ impl FrameEncoder {
 
         self.frame_id = self.frame_id.wrapping_add(1);
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+        // Steer adaptive JPEG quality to stay comfortably inside the 60 FPS frame budget.
+        if self.adaptive {
+            let target_q = self.preset.jpeg_quality();
+            if encode_us > 14_000 && self.last_jpeg_quality > 48 {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(48);
+            } else if encode_us < 7_000 && self.last_jpeg_quality < target_q {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(2).min(target_q);
+            }
+        }
+
+        // Release unused downscale scratch if streaming native resolution
+        if dw == sw && dh == sh && !self.scaled_bgra.is_empty() {
+            self.scaled_bgra = Vec::new();
+        }
 
         Ok(Some(EncodedFrame {
             frame_id: self.frame_id,
@@ -390,12 +430,17 @@ fn encode_full_bgra_jpeg(
     rgb: &mut Vec<u8>,
 ) -> Result<Vec<u8>, CodecError> {
     rgb.resize(w * h * 3, 0);
-    for (src, dst) in bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-    }
-    let mut out = Vec::with_capacity(w * h / 6);
+    // Parallel BGRA -> RGB conversion across worker threads for low-latency 60 FPS bursts
+    rgb.par_chunks_mut(w * 3)
+        .zip(bgra.par_chunks(w * 4))
+        .for_each(|(dst_row, src_row)| {
+            for (dst, src) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+        });
+    let mut out = Vec::with_capacity(w * h / 7);
     let encoder = JpegEncoder::new(&mut out, quality);
     encoder
         .encode(rgb, w as u16, h as u16, ColorType::Rgb)

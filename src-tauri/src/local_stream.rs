@@ -5,9 +5,10 @@ use lydesk_core::{
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -24,13 +25,68 @@ pub enum UiStreamEvent {
     },
 }
 
+/// Low-RAM 1-slot video mailbox + tiny prioritized control queue.
+/// Superseding stale video frames prevents multi-frame queue bloat AND slashes latency.
+#[derive(Default)]
+struct OutboundMailbox {
+    controls: VecDeque<Vec<u8>>,
+    latest_frame: Option<Vec<u8>>,
+}
+
+struct MailboxHandle {
+    queue: Mutex<OutboundMailbox>,
+    notify: Notify,
+}
+
+impl MailboxHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(OutboundMailbox::default()),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn push_control(&self, bytes: Vec<u8>) {
+        let mut q = self.queue.lock().await;
+        if q.controls.len() >= 4 {
+            q.controls.pop_front();
+        }
+        q.controls.push_back(bytes);
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    async fn set_frame(&self, bytes: Vec<u8>) {
+        let mut q = self.queue.lock().await;
+        q.latest_frame = Some(bytes);
+        drop(q);
+        self.notify.notify_one();
+    }
+
+    async fn pop_next(&self) -> Vec<u8> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut q = self.queue.lock().await;
+                if let Some(ctrl) = q.controls.pop_front() {
+                    return ctrl;
+                }
+                if let Some(frame) = q.latest_frame.take() {
+                    return frame;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Authenticated localhost (`127.0.0.1:0`) binary WebSocket server bridging the Rust viewer
-/// engine directly to the WebView `<canvas>` without JSON serialization overhead.
+/// engine directly to the WebView `<canvas>` without JSON serialization or queue lag.
 #[derive(Clone)]
 pub struct LocalStreamServer {
     pub port: u16,
     pub token: String,
-    out_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    out_slot: Arc<Mutex<Option<Arc<MailboxHandle>>>>,
     in_tx: Arc<Mutex<Option<mpsc::UnboundedSender<UiStreamEvent>>>>,
 }
 
@@ -47,7 +103,7 @@ impl LocalStreamServer {
         let server = Self {
             port,
             token: token.clone(),
-            out_tx: Arc::new(Mutex::new(None)),
+            out_slot: Arc::new(Mutex::new(None)),
             in_tx: Arc::new(Mutex::new(None)),
         };
 
@@ -59,7 +115,7 @@ impl LocalStreamServer {
                 };
                 let _ = tcp.set_nodelay(true);
                 let expected = token.clone();
-                let out_slot = srv_clone.out_tx.clone();
+                let out_slot = srv_clone.out_slot.clone();
                 let in_slot = srv_clone.in_tx.clone();
 
                 tokio::spawn(async move {
@@ -80,12 +136,13 @@ impl LocalStreamServer {
                         return;
                     };
                     let (mut ws_sink, mut ws_stream) = ws.split();
-                    // Bounded outgoing channel (4 frames max) prevents local WebView backpressure stall.
-                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
-                    *out_slot.lock().await = Some(tx);
+                    let mailbox = MailboxHandle::new();
+                    *out_slot.lock().await = Some(mailbox.clone());
 
+                    let writer_mb = mailbox.clone();
                     let writer = tokio::spawn(async move {
-                        while let Some(bytes) = rx.recv().await {
+                        loop {
+                            let bytes = writer_mb.pop_next().await;
                             if ws_sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
                                 break;
                             }
@@ -117,7 +174,9 @@ impl LocalStreamServer {
     }
 
     pub async fn send_clear(&self) {
-        self.send_raw(vec![0x04]).await;
+        if let Some(mb) = self.out_slot.lock().await.clone() {
+            mb.push_control(vec![0x04]).await;
+        }
     }
 
     pub async fn send_cursor(
@@ -146,12 +205,18 @@ impl LocalStreamServer {
             }
             None => buf.push(0),
         }
-        self.send_raw(buf).await;
+        if let Some(mb) = self.out_slot.lock().await.clone() {
+            mb.push_control(buf).await;
+        }
     }
 
     /// Converts an encrypted network frame into a zero-JSON loopback binary packet.
-    /// LZ4 tiles are decompressed here in native Rust so the browser JS only calls `putImageData` / `createImageBitmap`.
+    /// LZ4 tiles are decompressed here in native Rust and placed in a 1-slot latest-wins mailbox.
     pub async fn send_frame(&self, frame: EncodedFrame) -> Result<(), String> {
+        let mb = self.out_slot.lock().await.clone();
+        let Some(mb) = mb else {
+            return Ok(());
+        };
         let packet = match frame.payload {
             FramePayload::FullJpeg(jpeg) => {
                 let mut buf = Vec::with_capacity(13 + jpeg.len());
@@ -209,15 +274,8 @@ impl LocalStreamServer {
                 buf
             }
         };
-        self.send_raw(packet).await;
+        mb.set_frame(packet).await;
         Ok(())
-    }
-
-    async fn send_raw(&self, buf: Vec<u8>) {
-        let tx_opt = self.out_tx.lock().await.clone();
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(buf).await;
-        }
     }
 }
 

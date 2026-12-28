@@ -28,7 +28,37 @@ pub struct AppConfig {
     pub enable_upnp: bool,
     pub theme: String,
     pub reduced_motion: bool,
+    #[serde(default = "default_preset")]
+    pub default_preset: String,
+    #[serde(default = "default_fps")]
+    pub default_fps: u8,
+    #[serde(default = "default_res_cap")]
+    pub resolution_cap: u16,
+    #[serde(default = "default_capture_mode")]
+    pub capture_mode: String,
+    #[serde(default = "default_true")]
+    pub low_ram_mode: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_quality: bool,
+    #[serde(default = "default_true")]
+    pub show_remote_cursor: bool,
     pub recent_connections: Vec<RecentConnection>,
+}
+
+fn default_preset() -> String {
+    "low_latency".to_string()
+}
+fn default_fps() -> u8 {
+    60
+}
+fn default_res_cap() -> u16 {
+    1600
+}
+fn default_capture_mode() -> String {
+    "auto".to_string()
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -47,6 +77,13 @@ impl Default for AppConfig {
             enable_upnp: false,
             theme: "dark".to_string(),
             reduced_motion: false,
+            default_preset: default_preset(),
+            default_fps: default_fps(),
+            resolution_cap: default_res_cap(),
+            capture_mode: default_capture_mode(),
+            low_ram_mode: true,
+            adaptive_quality: true,
+            show_remote_cursor: true,
             recent_connections: Vec::new(),
         }
     }
@@ -171,6 +208,13 @@ pub struct PublicConfig {
     pub enable_upnp: bool,
     pub theme: String,
     pub reduced_motion: bool,
+    pub default_preset: String,
+    pub default_fps: u8,
+    pub resolution_cap: u16,
+    pub capture_mode: String,
+    pub low_ram_mode: bool,
+    pub adaptive_quality: bool,
+    pub show_remote_cursor: bool,
     pub recent_connections: Vec<RecentConnection>,
 }
 
@@ -189,6 +233,13 @@ impl From<&AppConfig> for PublicConfig {
             enable_upnp: c.enable_upnp,
             theme: c.theme.clone(),
             reduced_motion: c.reduced_motion,
+            default_preset: c.default_preset.clone(),
+            default_fps: c.default_fps,
+            resolution_cap: c.resolution_cap,
+            capture_mode: c.capture_mode.clone(),
+            low_ram_mode: c.low_ram_mode,
+            adaptive_quality: c.adaptive_quality,
+            show_remote_cursor: c.show_remote_cursor,
             recent_connections: c.recent_connections.clone(),
         }
     }

@@ -1,6 +1,7 @@
 use crate::clipboard;
 use crate::config::AppConfig;
 use crate::local_stream::{LocalStreamServer, UiStreamEvent};
+use crate::memory::trim_tree_working_set;
 use lydesk_core::discovery::{bind_discovery_socket, send_query, PeerRegistry};
 use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
 use lydesk_core::{
@@ -251,13 +252,22 @@ impl ViewerRuntime {
         self.local_stream.send_clear().await;
         self.local_stream.set_input_sink(Some(ui_tx)).await;
 
-        // Request initial keyframe & balanced 60fps default
+        // Request initial keyframe & user's saved quality/FPS/resolution defaults
+        let init_preset = match cfg.default_preset.as_str() {
+            "ultra" => QualityPreset::Ultra,
+            "bandwidth" => QualityPreset::Bandwidth,
+            "low_latency" => QualityPreset::LowLatency,
+            _ => QualityPreset::Balanced,
+        };
+        let init_fps = cfg.default_fps.clamp(15, 60);
+        let init_cap = cfg.resolution_cap;
+        let low_ram_on = cfg.low_ram_mode;
         let _ = out_tx.send(Message::RequestKeyframe).await;
         let _ = out_tx
             .send(Message::SetQuality {
-                preset: QualityPreset::Balanced,
-                target_fps: 60,
-                max_width: QualityPreset::Balanced.default_max_width(),
+                preset: init_preset,
+                target_fps: init_fps,
+                max_width: init_cap,
             })
             .await;
 
@@ -278,7 +288,8 @@ impl ViewerRuntime {
         let ui_out = out_tx.clone();
         let ui_task = tokio::spawn(async move {
             let mut pending_move: Option<(u16, u16)> = None;
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(8));
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(4));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     maybe_ev = ui_rx.recv() => {
@@ -546,6 +557,9 @@ impl ViewerRuntime {
             }
             session_dto.state = "idle".into();
             session_dto.error = end_reason;
+            if low_ram_on {
+                tokio::task::spawn_blocking(trim_tree_working_set);
+            }
             me.emit_state(session_dto).await;
         });
 
@@ -765,6 +779,7 @@ impl ViewerRuntime {
         let p = match preset.as_str() {
             "ultra" => QualityPreset::Ultra,
             "bandwidth" => QualityPreset::Bandwidth,
+            "low_latency" => QualityPreset::LowLatency,
             _ => QualityPreset::Balanced,
         };
         let guard = self.active.lock().await;

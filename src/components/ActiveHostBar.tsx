@@ -32,25 +32,25 @@ export function ActiveHostBar({
   return (
     <div className="host-bar">
       <div className="host-bar-left">
-        <Radio size={14} />
+        <Radio size={13} />
         <span>
           <strong>{session.client_name}</strong> connected
         </span>
-        <span className="mono" style={{ fontSize: 11.5, opacity: 0.72 }}>
-          {mins}:{secs} · {session.backend} · Ctrl+Alt+Shift+Q to end
+        <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>
+          {mins}:{secs} · {session.backend} · Ctrl+Alt+Shift+Q
         </span>
       </div>
       <div className="host-bar-actions">
         <button type="button" className="host-bar-btn" onClick={onToggleControl}>
-          <MousePointer2 size={13} />
+          <MousePointer2 size={12.5} />
           {session.allow_control ? "Control ON" : "View Only"}
         </button>
         <button type="button" className="host-bar-btn" onClick={onToggleClipboard}>
-          <Clipboard size={13} />
+          <Clipboard size={12.5} />
           {session.allow_clipboard ? "Clipboard ON" : "Clipboard OFF"}
         </button>
         <button type="button" className="host-bar-btn solid" onClick={onDisconnect}>
-          <Power size={13} />
+          <Power size={12.5} />
           End
         </button>
       </div>

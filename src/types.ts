@@ -5,6 +5,9 @@ export interface RecentConnection {
   last_connected_ms: number;
 }
 
+export type StreamPreset = "low_latency" | "balanced" | "ultra" | "bandwidth";
+export type CaptureMode = "auto" | "gdi";
+
 export interface PublicConfig {
   device_name: string;
   host_port: number;
@@ -18,7 +21,25 @@ export interface PublicConfig {
   enable_upnp: boolean;
   theme: "dark" | "light";
   reduced_motion: boolean;
+  default_preset: StreamPreset;
+  default_fps: 30 | 60;
+  resolution_cap: 0 | 1920 | 1600 | 1280 | 960;
+  capture_mode: CaptureMode;
+  low_ram_mode: boolean;
+  adaptive_quality: boolean;
+  show_remote_cursor: boolean;
   recent_connections: RecentConnection[];
+}
+
+export interface MemoryStats {
+  rust_ws_mb: number;
+  rust_private_mb: number;
+  webview_ws_mb: number;
+  webview_private_mb: number;
+  total_ws_mb: number;
+  total_private_mb: number;
+  process_count: number;
+  budget_mb: number;
 }
 
 export interface ActiveHostSession {
@@ -143,5 +164,12 @@ export interface SettingsPatch {
   enable_upnp?: boolean;
   theme?: "dark" | "light";
   reduced_motion?: boolean;
+  default_preset?: StreamPreset;
+  default_fps?: 30 | 60;
+  resolution_cap?: 0 | 1920 | 1600 | 1280 | 960;
+  capture_mode?: CaptureMode;
+  low_ram_mode?: boolean;
+  adaptive_quality?: boolean;
+  show_remote_cursor?: boolean;
   passcode?: string;
 }

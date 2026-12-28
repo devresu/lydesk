@@ -44,10 +44,10 @@ export function StartupVfx({ reducedMotion, onDone }: Props) {
             y="14"
             width="38"
             height="32"
-            rx="6"
+            rx="7"
             stroke="#A1A1AA"
-            strokeWidth="3.5"
-            fill="#111113"
+            strokeWidth="4.5"
+            fill="#141418"
           />
           <rect
             className="vfx-frame-front"
@@ -55,16 +55,25 @@ export function StartupVfx({ reducedMotion, onDone }: Props) {
             y="30"
             width="38"
             height="32"
-            rx="6"
+            rx="7"
             stroke="#FAFAFA"
-            strokeWidth="3.5"
+            strokeWidth="4.5"
             fill="#09090B"
+          />
+          <rect
+            className="vfx-node"
+            x="21"
+            y="42"
+            width="20"
+            height="5"
+            rx="2.5"
+            fill="#FAFAFA"
           />
           <circle
             className="vfx-node"
-            cx="38"
-            cy="38"
-            r="3.2"
+            cx="55"
+            cy="27"
+            r="3.6"
             fill="#FAFAFA"
           />
         </svg>

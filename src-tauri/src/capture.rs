@@ -29,6 +29,7 @@ mod win_impl {
     use std::mem::{size_of, zeroed};
     use windows::core::Interface;
     use windows::Win32::Foundation::{BOOL, HMODULE, LPARAM, POINT, RECT, TRUE};
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -137,6 +138,24 @@ mod win_impl {
             }
         }
         list
+    }
+
+    /// RAII guard locking Windows timer resolution to 1 ms during 60 FPS capture sessions.
+    pub struct HighResTimerGuard;
+    impl HighResTimerGuard {
+        pub fn acquire() -> Self {
+            unsafe {
+                let _ = timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
     }
 
     struct DuplSession {
@@ -252,6 +271,7 @@ mod win_impl {
             &mut self,
             timeout_ms: u32,
             bgra_out: &mut Vec<u8>,
+            force_full_copy: bool,
         ) -> Result<Option<(Option<Vec<Rect>>, u32)>, DxgiFailure> {
             let t0 = Instant::now();
             unsafe {
@@ -300,11 +320,31 @@ mod win_impl {
 
                 let row_bytes = (self.width as usize) * 4;
                 let total = row_bytes * (self.height as usize);
-                if bgra_out.len() != total {
+                let buffer_fresh = bgra_out.len() != total;
+                if buffer_fresh {
                     bgra_out.resize(total, 255);
                 }
                 let src_base = mapped.pData as *const u8;
                 let pitch = mapped.RowPitch as usize;
+
+                // Copy ONLY hardware dirty rectangles when buffer is already seeded!
+                if !force_full_copy && !buffer_fresh {
+                    if let Some(ref rects) = dirty_rects {
+                        for r in rects {
+                            let x_off = (r.x as usize) * 4;
+                            let copy_len = (r.w as usize) * 4;
+                            for y in (r.y as usize)..((r.y + r.h) as usize).min(self.height as usize) {
+                                let src_ptr = src_base.add(y * pitch + x_off);
+                                let dst_ptr = bgra_out.as_mut_ptr().add(y * row_bytes + x_off);
+                                std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_len);
+                            }
+                        }
+                        self.context.Unmap(&self.staging, 0);
+                        let capture_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        return Ok(Some((dirty_rects, capture_us)));
+                    }
+                }
+
                 for y in 0..(self.height as usize) {
                     let src_row = src_base.add(y * pitch);
                     let dst_row = bgra_out.as_mut_ptr().add(y * row_bytes);
@@ -424,7 +464,7 @@ mod win_impl {
             }
         }
 
-        fn capture(&mut self, mon: &MonitorInfo, out: &mut Vec<u8>) -> Result<u32, String> {
+        fn capture_zero_copy(&mut self, mon: &MonitorInfo) -> Result<(&[u8], u32), String> {
             let t0 = Instant::now();
             unsafe {
                 let screen_dc = GetDC(windows::Win32::Foundation::HWND::default());
@@ -442,12 +482,9 @@ mod win_impl {
                 let _ = ReleaseDC(windows::Win32::Foundation::HWND::default(), screen_dc);
                 ok.map_err(|e| format!("GDI BitBlt failed: {e}"))?;
                 let len = (self.width as usize) * (self.height as usize) * 4;
-                if out.len() != len {
-                    out.resize(len, 255);
-                }
-                std::ptr::copy_nonoverlapping(self.bits, out.as_mut_ptr(), len);
+                let slice = std::slice::from_raw_parts(self.bits as *const u8, len);
+                Ok((slice, t0.elapsed().as_micros().min(u32::MAX as u128) as u32))
             }
-            Ok(t0.elapsed().as_micros().min(u32::MAX as u128) as u32)
         }
     }
 
@@ -463,6 +500,7 @@ mod win_impl {
 
     pub struct ScreenCapturer {
         monitor: MonitorInfo,
+        force_gdi: bool,
         dxgi: Option<DuplSession>,
         dxgi_backoff: u32,
         gdi: Option<GdiSession>,
@@ -474,10 +512,20 @@ mod win_impl {
     }
 
     impl ScreenCapturer {
+        #[cfg(test)]
         pub fn new(monitor: MonitorInfo) -> Self {
-            let dxgi = DuplSession::create_for_monitor(&monitor).ok();
+            Self::new_with_mode(monitor, false)
+        }
+
+        pub fn new_with_mode(monitor: MonitorInfo, force_gdi: bool) -> Self {
+            let dxgi = if force_gdi {
+                None
+            } else {
+                DuplSession::create_for_monitor(&monitor).ok()
+            };
             Self {
                 monitor,
+                force_gdi,
                 dxgi,
                 dxgi_backoff: 0,
                 gdi: None,
@@ -491,9 +539,14 @@ mod win_impl {
 
         pub fn set_monitor(&mut self, monitor: MonitorInfo) {
             self.monitor = monitor;
-            self.dxgi = DuplSession::create_for_monitor(&self.monitor).ok();
+            self.dxgi = if self.force_gdi {
+                None
+            } else {
+                DuplSession::create_for_monitor(&self.monitor).ok()
+            };
             self.dxgi_backoff = 0;
             self.gdi = None;
+            self.bgra_buf = Vec::new();
             self.need_first_frame = true;
         }
 
@@ -509,11 +562,12 @@ mod win_impl {
             &mut self,
             timeout_ms: u32,
         ) -> Result<Option<CapturedFrameRef<'_>>, String> {
-            // Try DXGI first if available (or periodically retry after ACCESS_LOST).
-            if self.dxgi.is_none() {
+            // Try DXGI first unless user forced GDI.
+            if !self.force_gdi && self.dxgi.is_none() {
                 if self.dxgi_backoff == 0 {
                     if let Ok(session) = DuplSession::create_for_monitor(&self.monitor) {
                         self.dxgi = Some(session);
+                        self.gdi = None;
                         self.need_first_frame = true;
                     } else {
                         self.dxgi_backoff = 90;
@@ -524,9 +578,10 @@ mod win_impl {
             }
 
             if let Some(ref mut dxgi) = self.dxgi {
-                match dxgi.capture(timeout_ms, &mut self.bgra_buf) {
+                let need_full = self.need_first_frame;
+                match dxgi.capture(timeout_ms, &mut self.bgra_buf, need_full) {
                     Ok(Some((dirty, capture_us))) => {
-                        let dirty_rects = if self.need_first_frame {
+                        let dirty_rects = if need_full {
                             self.need_first_frame = false;
                             None
                         } else {
@@ -542,7 +597,7 @@ mod win_impl {
                         }));
                     }
                     Ok(None) => {
-                        if !self.need_first_frame {
+                        if !need_full {
                             return Ok(None);
                         }
                         // On initial connect with static desktop, grab 1 frame via GDI immediately.
@@ -554,7 +609,7 @@ mod win_impl {
                 }
             }
 
-            // GDI BitBlt fallback (or initial static frame grab).
+            // Zero-copy GDI BitBlt fallback (reads straight from DIB section, saves ~6 MB + memcpy!)
             let w = self.monitor.width.max(1) as i32;
             let h = self.monitor.height.max(1) as i32;
             if self
@@ -564,14 +619,15 @@ mod win_impl {
                 .unwrap_or(true)
             {
                 self.gdi = Some(GdiSession::new(w, h)?);
+                self.bgra_buf = Vec::new();
             }
             let gdi = self.gdi.as_mut().unwrap();
-            let capture_us = gdi.capture(&self.monitor, &mut self.bgra_buf)?;
+            let (slice, capture_us) = gdi.capture_zero_copy(&self.monitor)?;
             self.need_first_frame = false;
             Ok(Some(CapturedFrameRef {
                 width: w as u16,
                 height: h as u16,
-                bgra: &self.bgra_buf,
+                bgra: slice,
                 dirty_rects: None,
                 capture_us,
                 backend: "GDI",
@@ -711,7 +767,16 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{enumerate_monitors, is_process_elevated, ScreenCapturer};
+pub use win_impl::{enumerate_monitors, is_process_elevated, HighResTimerGuard, ScreenCapturer};
+
+#[cfg(not(windows))]
+pub struct HighResTimerGuard;
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    pub fn acquire() -> Self {
+        Self
+    }
+}
 
 #[cfg(not(windows))]
 pub fn is_process_elevated() -> bool {

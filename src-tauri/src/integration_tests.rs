@@ -95,6 +95,26 @@ fn real_screen_capture_and_codec_benchmark() {
         .expect("expected delta frame");
     let d_ms = d0.elapsed().as_secs_f64() * 1000.0;
     let d_bytes = Message::VideoFrame(delta).encode().unwrap().len();
+    // Test LowLatency preset + release buffer shrinkage + zero-copy capture speed
+    let mut ll = FrameEncoder::new(QualityPreset::LowLatency);
+    let t_ll = Instant::now();
+    let f_ll = ll
+        .encode_bgra(&delta_buf, fw, fh, None, true, cap_us)
+        .expect("low latency encode failed")
+        .expect("expected low latency keyframe");
+    let ll_ms = t_ll.elapsed().as_secs_f64() * 1000.0;
+    let ll_w = f_ll.width;
+    let ll_h = f_ll.height;
+    let ll_kb = Message::VideoFrame(f_ll).encode().unwrap().len() as f64 / 1024.0;
+    println!("LowLatency {ll_w}x{ll_h} keyframe encoded in {ll_ms:.2} ms ({ll_kb:.1} KB)");
+    ll.release_buffers();
+
+    let mem = crate::memory::query_memory_stats();
+    println!(
+        "Memory stats: Rust priv={:.1} MB, WS={:.1} MB, Total priv={:.1} MB, procs={}",
+        mem.rust_private_mb, mem.rust_ws_mb, mem.total_private_mb, mem.process_count
+    );
+
     println!("Small dirty-rect delta encoded in {:.2} ms, wire size = {} B", d_ms, d_bytes);
     assert!(d_bytes < 40_000, "Small delta unexpectedly large: {d_bytes} bytes");
 }

@@ -1,19 +1,55 @@
 import { invoke } from "@tauri-apps/api/core";
-import { FolderOpen, X } from "lucide-react";
-import { useState } from "react";
-import type { HostStatus, PublicConfig, RelayTestResult, SettingsPatch } from "../types";
+import {
+  Cpu,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  Gauge,
+  Globe,
+  RefreshCw,
+  Shield,
+  Sliders,
+  X,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import type {
+  CaptureMode,
+  HostStatus,
+  MemoryStats,
+  PublicConfig,
+  RelayTestResult,
+  SettingsPatch,
+  StreamPreset,
+} from "../types";
+
+export type SettingsTab = "general" | "performance" | "security" | "network";
 
 interface Props {
   config: PublicConfig;
   hostStatus: HostStatus | null;
+  memory: MemoryStats | null;
+  initialTab?: SettingsTab;
   onSave: (patch: SettingsPatch) => Promise<void>;
+  onRefreshMemory: () => Promise<void>;
+  onTrimMemory: () => Promise<void>;
   onClose: () => void;
 }
 
-export function SettingsModal({ config, hostStatus, onSave, onClose }: Props) {
+export function SettingsModal({
+  config,
+  hostStatus,
+  memory,
+  initialTab = "general",
+  onSave,
+  onRefreshMemory,
+  onTrimMemory,
+  onClose,
+}: Props) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [deviceName, setDeviceName] = useState(config.device_name);
   const [relayServer, setRelayServer] = useState(config.relay_server);
   const [passcode, setPasscode] = useState("");
+  const [showPasscode, setShowPasscode] = useState(false);
   const [clearPasscode, setClearPasscode] = useState(false);
   const [enableUpnp, setEnableUpnp] = useState(config.enable_upnp);
   const [requireApproval, setRequireApproval] = useState(config.require_approval);
@@ -22,9 +58,26 @@ export function SettingsModal({ config, hostStatus, onSave, onClose }: Props) {
   const [allowFiles, setAllowFiles] = useState(config.default_allow_files);
   const [theme, setTheme] = useState<"dark" | "light">(config.theme);
   const [reducedMotion, setReducedMotion] = useState(config.reduced_motion);
+  const [preset, setPreset] = useState<StreamPreset>(config.default_preset);
+  const [fps, setFps] = useState<30 | 60>(config.default_fps);
+  const [resCap, setResCap] = useState<0 | 1920 | 1600 | 1280 | 960>(config.resolution_cap);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>(config.capture_mode);
+  const [lowRamMode, setLowRamMode] = useState(config.low_ram_mode);
+  const [adaptiveQuality, setAdaptiveQuality] = useState(config.adaptive_quality);
+  const [showRemoteCursor, setShowRemoteCursor] = useState(config.show_remote_cursor);
   const [saving, setSaving] = useState(false);
+  const [trimming, setTrimming] = useState(false);
   const [relayTest, setRelayTest] = useState<RelayTestResult | null>(null);
   const [testingRelay, setTestingRelay] = useState(false);
+
+  useEffect(() => {
+    void onRefreshMemory();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, onRefreshMemory]);
 
   async function handleTestRelay() {
     setTestingRelay(true);
@@ -36,6 +89,15 @@ export function SettingsModal({ config, hostStatus, onSave, onClose }: Props) {
       setRelayTest({ ok: false, rtt_ms: null, error: String(e) });
     } finally {
       setTestingRelay(false);
+    }
+  }
+
+  async function handleTrim() {
+    setTrimming(true);
+    try {
+      await onTrimMemory();
+    } finally {
+      window.setTimeout(() => setTrimming(false), 260);
     }
   }
 
@@ -52,6 +114,13 @@ export function SettingsModal({ config, hostStatus, onSave, onClose }: Props) {
         default_allow_files: allowFiles,
         theme,
         reduced_motion: reducedMotion,
+        default_preset: preset,
+        default_fps: fps,
+        resolution_cap: resCap,
+        capture_mode: captureMode,
+        low_ram_mode: lowRamMode,
+        adaptive_quality: adaptiveQuality,
+        show_remote_cursor: showRemoteCursor,
       };
       if (clearPasscode) {
         patch.passcode = "";
@@ -65,208 +134,525 @@ export function SettingsModal({ config, hostStatus, onSave, onClose }: Props) {
     }
   }
 
+  const tabs: { id: SettingsTab; label: string; icon: typeof Sliders }[] = [
+    { id: "general", label: "General", icon: Sliders },
+    { id: "performance", label: "Performance", icon: Gauge },
+    { id: "security", label: "Security", icon: Shield },
+    { id: "network", label: "Network", icon: Globe },
+  ];
+
+  const rustPrivate = memory?.rust_private_mb ?? 0;
+  const totalPrivate = memory?.total_private_mb ?? 0;
+  const totalWs = memory?.total_ws_mb ?? 0;
+  const budget = memory?.budget_mb ?? 120;
+  const memPct = Math.min(100, Math.round((totalPrivate / budget) * 100));
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal wide" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <h2 className="modal-title">Settings</h2>
-            <p className="modal-sub">Identity, security, networking, and appearance</p>
+      <div className="settings-shell" onClick={(e) => e.stopPropagation()}>
+        <aside className="settings-nav">
+          <div className="settings-nav-head">
+            <h2>Settings</h2>
+            <span>v1.1.0</span>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose}>
-            <X size={15} />
-          </button>
-        </div>
+          <nav className="settings-nav-list">
+            {tabs.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`nav-item ${tab === item.id ? "active" : ""}`}
+                  onClick={() => setTab(item.id)}
+                >
+                  <Icon size={14} strokeWidth={1.8} />
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
 
-        <div className="field">
-          <label className="field-label">Device Name</label>
-          <input
-            className="text-input"
-            value={deviceName}
-            onChange={(e) => setDeviceName(e.target.value)}
-            maxLength={48}
-          />
-        </div>
-
-        <div className="field">
-          <label className="field-label">
-            Relay / Rendezvous Server (optional — for Internet-wide 5-char codes)
-          </label>
-          <div className="field-row">
-            <input
-              className="text-input mono"
-              placeholder="relay.example.com:47922"
-              value={relayServer}
-              onChange={(e) => {
-                setRelayServer(e.target.value);
-                setRelayTest(null);
-              }}
-            />
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={handleTestRelay}
-              disabled={testingRelay || !relayServer.trim()}
-            >
-              {testingRelay ? "Testing…" : "Test"}
-            </button>
-          </div>
-          <span style={{ fontSize: 11.5, color: "var(--fg-subtle)" }}>
-            Leave empty for zero-config LAN discovery & direct IP. Self-host `lydesk-relay` to resolve 5-character codes across the open Internet.
-          </span>
-          {relayTest && (
-            <span className="mono" style={{ fontSize: 11.5, color: "var(--fg)" }}>
-              {relayTest.ok
-                ? `Online · ${relayTest.rtt_ms?.toFixed(1)} ms RTT`
-                : `Failed · ${relayTest.error}`}
-            </span>
-          )}
-        </div>
-
-        <div className="field">
-          <label className="field-label">
-            Unattended Host Passcode ({config.has_passcode && !clearPasscode ? "currently set" : "not set"})
-          </label>
-          <div className="field-row">
-            <input
-              type="password"
-              className="text-input"
-              placeholder={config.has_passcode ? "Enter new passcode to replace" : "Optional extra passcode"}
-              value={passcode}
-              onChange={(e) => {
-                setPasscode(e.target.value);
-                setClearPasscode(false);
-              }}
-            />
-            {config.has_passcode && (
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => {
-                  setClearPasscode(true);
-                  setPasscode("");
-                }}
-              >
-                {clearPasscode ? "Will Clear" : "Clear"}
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div>
-          <div className="toggle-row">
-            <div>
-              <strong>Ask before connecting</strong>
-              <small>Show an Accept / View Only / Decline prompt for incoming peers</small>
-            </div>
-            <button
-              type="button"
-              className={`switch ${requireApproval ? "on" : ""}`}
-              onClick={() => setRequireApproval((v) => !v)}
-            />
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>Allow mouse & keyboard control</strong>
-              <small>Disable to default all incoming sessions to View Only</small>
-            </div>
-            <button
-              type="button"
-              className={`switch ${allowControl ? "on" : ""}`}
-              onClick={() => setAllowControl((v) => !v)}
-            />
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>Clipboard sync & file transfer</strong>
-              <small>Permit clipboard sharing and drag-and-drop file receipt</small>
-            </div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                type="button"
-                className={`icon-btn ${allowClipboard ? "active" : ""}`}
-                onClick={() => setAllowClipboard((v) => !v)}
-              >
-                Clipboard
-              </button>
-              <button
-                type="button"
-                className={`icon-btn ${allowFiles ? "active" : ""}`}
-                onClick={() => setAllowFiles((v) => !v)}
-              >
-                Files
-              </button>
-            </div>
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>UPnP auto port-forward</strong>
-              <small>
-                {hostStatus?.upnp_status ?? "Try mapping TCP port automatically on your router"}
-              </small>
-            </div>
-            <button
-              type="button"
-              className={`switch ${enableUpnp ? "on" : ""}`}
-              onClick={() => setEnableUpnp((v) => !v)}
-            />
-          </div>
-
-          <div className="toggle-row">
-            <div>
-              <strong>Appearance & motion</strong>
-              <small>Switch monochrome polarity or disable animations</small>
-            </div>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                type="button"
-                className={`icon-btn ${theme === "dark" ? "active" : ""}`}
-                onClick={() => setTheme("dark")}
-              >
-                Dark
-              </button>
-              <button
-                type="button"
-                className={`icon-btn ${theme === "light" ? "active" : ""}`}
-                onClick={() => setTheme("light")}
-              >
-                Light
-              </button>
-              <button
-                type="button"
-                className={`icon-btn ${reducedMotion ? "active" : ""}`}
-                onClick={() => setReducedMotion((v) => !v)}
-              >
-                Still
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="modal-footer" style={{ justifyContent: "space-between" }}>
           <button
             type="button"
-            className="btn-ghost"
+            className="btn-ghost sm"
+            style={{ marginTop: "auto", width: "100%", justifyContent: "flex-start" }}
             onClick={() => void invoke("open_received_folder")}
           >
-            <FolderOpen size={14} />
+            <FolderOpen size={13} />
             Received Files
           </button>
-          <div style={{ display: "flex", gap: 8 }}>
+        </aside>
+
+        <div className="settings-body">
+          <div className="settings-body-head">
+            <div>
+              <h3>{tabs.find((t) => t.id === tab)?.label}</h3>
+              <p>
+                {tab === "general" && "Identity, default stream style, and theme."}
+                {tab === "performance" && "Frame pacing, encoder tuning, and the 120 MB memory target."}
+                {tab === "security" && "Access prompts, permissions, and optional passcode."}
+                {tab === "network" && "LAN discovery, direct endpoint, UPnP, and optional relay."}
+              </p>
+            </div>
+            <button type="button" className="icon-btn sm" onClick={onClose} aria-label="Close settings">
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="settings-pane">
+            {tab === "general" && (
+              <>
+                <div className="field">
+                  <label className="field-label">Device Name</label>
+                  <input
+                    className="text-input"
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    maxLength={48}
+                    placeholder="My-PC"
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Default stream profile</strong>
+                    <small>Applied automatically when starting new sessions</small>
+                  </div>
+                  <div className="segmented">
+                    {(
+                      [
+                        { id: "low_latency", label: "Fast" },
+                        { id: "balanced", label: "Balanced" },
+                        { id: "ultra", label: "Ultra" },
+                        { id: "bandwidth", label: "Saver" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={preset === opt.id ? "active" : ""}
+                        onClick={() => setPreset(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Target frame rate</strong>
+                    <small>60 FPS uses a 1 ms Windows timer for smooth pacing</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={fps === 30 ? "active" : ""}
+                      onClick={() => setFps(30)}
+                    >
+                      30 FPS
+                    </button>
+                    <button
+                      type="button"
+                      className={fps === 60 ? "active" : ""}
+                      onClick={() => setFps(60)}
+                    >
+                      60 FPS
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Theme</strong>
+                    <small>Minimalist monochrome palette</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={theme === "dark" ? "active" : ""}
+                      onClick={() => setTheme("dark")}
+                    >
+                      Dark
+                    </button>
+                    <button
+                      type="button"
+                      className={theme === "light" ? "active" : ""}
+                      onClick={() => setTheme("light")}
+                    >
+                      Light
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Startup animation & motion</strong>
+                    <small>Disable for instant zero-animation transitions</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={!reducedMotion ? "active" : ""}
+                      onClick={() => setReducedMotion(false)}
+                    >
+                      Smooth
+                    </button>
+                    <button
+                      type="button"
+                      className={reducedMotion ? "active" : ""}
+                      onClick={() => setReducedMotion(true)}
+                    >
+                      Reduced
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === "performance" && (
+              <>
+                <div className="mem-card">
+                  <div className="mem-card-top">
+                    <div className="row-with-icon">
+                      <Cpu size={14} />
+                      <strong>Live Memory Footprint</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-chip"
+                      onClick={() => void handleTrim()}
+                      disabled={trimming}
+                    >
+                      <RefreshCw size={11.5} className={trimming ? "spinning" : ""} />
+                      Trim RAM
+                    </button>
+                  </div>
+                  <div className="mem-stats-grid">
+                    <div>
+                      <span className="mem-k">Rust Engine</span>
+                      <span className="mem-v">{rustPrivate.toFixed(1)} MB</span>
+                    </div>
+                    <div>
+                      <span className="mem-k">Private Total</span>
+                      <span className="mem-v">
+                        {totalPrivate.toFixed(1)} / {budget.toFixed(0)} MB
+                      </span>
+                    </div>
+                    <div>
+                      <span className="mem-k">Working Set</span>
+                      <span className="mem-v">{totalWs.toFixed(1)} MB</span>
+                    </div>
+                  </div>
+                  <div className="progress-track" style={{ background: "var(--surface-3)" }}>
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${memPct}%`,
+                        background: "var(--fg)",
+                      }}
+                    />
+                  </div>
+                  <small style={{ color: "var(--fg-subtle)", fontSize: 11 }}>
+                    Native Rust backend stays well under 15 MB. Total reflects {memory?.process_count ?? 1} processes including the embedded WebView2 UI.
+                  </small>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Low-RAM mode (≤120 MB target)</strong>
+                    <small>Single-slot frame mailbox, frees buffers when idle, trims working set</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={lowRamMode}
+                    className={`switch ${lowRamMode ? "on" : ""}`}
+                    onClick={() => setLowRamMode((v) => !v)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Capture engine</strong>
+                    <small>DXGI uses dirty-rect partial copies with automatic GDI fallback</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={captureMode === "auto" ? "active" : ""}
+                      onClick={() => setCaptureMode("auto")}
+                    >
+                      Auto DXGI
+                    </button>
+                    <button
+                      type="button"
+                      className={captureMode === "gdi" ? "active" : ""}
+                      onClick={() => setCaptureMode("gdi")}
+                    >
+                      GDI
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Max stream width</strong>
+                    <small>Lower caps reduce encode latency and bandwidth on integrated GPUs</small>
+                  </div>
+                  <div className="segmented">
+                    {(
+                      [
+                        { v: 0, l: "Native" },
+                        { v: 1920, l: "1920" },
+                        { v: 1600, l: "1600" },
+                        { v: 1280, l: "1280" },
+                        { v: 960, l: "960" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.v}
+                        type="button"
+                        className={resCap === opt.v ? "active" : ""}
+                        onClick={() => setResCap(opt.v)}
+                      >
+                        {opt.l}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Adaptive quality & remote cursor</strong>
+                    <small>Dynamically tunes JPEG quality to stay inside the 16.6 ms frame budget</small>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <label className="switch-label">
+                      <span>Adaptive</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={adaptiveQuality}
+                        className={`switch ${adaptiveQuality ? "on" : ""}`}
+                        onClick={() => setAdaptiveQuality((v) => !v)}
+                      />
+                    </label>
+                    <label className="switch-label">
+                      <span>Cursor</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={showRemoteCursor}
+                        className={`switch ${showRemoteCursor ? "on" : ""}`}
+                        onClick={() => setShowRemoteCursor((v) => !v)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === "security" && (
+              <>
+                <div className="field">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <label className="field-label">Unattended Host Passcode</label>
+                    <span className="micro-badge">
+                      {config.has_passcode && !clearPasscode ? "CONFIGURED" : "NOT SET"}
+                    </span>
+                  </div>
+                  <div className="field-row">
+                    <div className="input-with-icon" style={{ flex: 1 }}>
+                      <input
+                        type={showPasscode ? "text" : "password"}
+                        className="text-input"
+                        placeholder={
+                          config.has_passcode
+                            ? "Enter new passcode to replace"
+                            : "Optional second factor beyond 5-char code"
+                        }
+                        value={passcode}
+                        onChange={(e) => {
+                          setPasscode(e.target.value);
+                          setClearPasscode(false);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="input-eye-btn"
+                        onClick={() => setShowPasscode((v) => !v)}
+                        aria-label="Toggle passcode visibility"
+                      >
+                        {showPasscode ? <EyeOff size={14} /> : <Eye size={14} />}
+                      </button>
+                    </div>
+                    {config.has_passcode && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        onClick={() => {
+                          setClearPasscode((c) => !c);
+                          setPasscode("");
+                        }}
+                      >
+                        {clearPasscode ? "Undo" : "Clear"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Ask before connecting</strong>
+                    <small>Prompt with Accept, View Only, and Decline on incoming requests</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={requireApproval}
+                    className={`switch ${requireApproval ? "on" : ""}`}
+                    onClick={() => setRequireApproval((v) => !v)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Allow mouse & keyboard control</strong>
+                    <small>Turn off to default all incoming connections to View Only</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={allowControl}
+                    className={`switch ${allowControl ? "on" : ""}`}
+                    onClick={() => setAllowControl((v) => !v)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Allow clipboard sync</strong>
+                    <small>Share copied text between host and viewer with echo protection</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={allowClipboard}
+                    className={`switch ${allowClipboard ? "on" : ""}`}
+                    onClick={() => setAllowClipboard((v) => !v)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Allow file transfer</strong>
+                    <small>Save drag-and-drop files safely to Downloads/LyDesk Received</small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={allowFiles}
+                    className={`switch ${allowFiles ? "on" : ""}`}
+                    onClick={() => setAllowFiles((v) => !v)}
+                  />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Emergency disconnect hotkey</strong>
+                    <small>Instantly terminates any active host session and releases held keys</small>
+                  </div>
+                  <div className="kbd-group">
+                    <kbd>Ctrl</kbd>
+                    <kbd>Alt</kbd>
+                    <kbd>Shift</kbd>
+                    <kbd>Q</kbd>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {tab === "network" && (
+              <>
+                <div className="mem-card" style={{ gap: 10 }}>
+                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                    <div>
+                      <span className="mem-k">Host Port</span>
+                      <span className="mem-v mono">{hostStatus?.port ?? config.host_port}</span>
+                    </div>
+                    <div>
+                      <span className="mem-k">Local IPv4</span>
+                      <span className="mem-v mono">
+                        {hostStatus?.local_addrs?.[0] ?? "127.0.0.1"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Relay / Rendezvous Server (optional)</label>
+                  <div className="field-row">
+                    <input
+                      className="text-input mono"
+                      placeholder="relay.yourdomain.com:47922"
+                      value={relayServer}
+                      onChange={(e) => {
+                        setRelayServer(e.target.value);
+                        setRelayTest(null);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void handleTestRelay()}
+                      disabled={testingRelay || !relayServer.trim()}
+                    >
+                      {testingRelay ? "Pinging…" : "Ping"}
+                    </button>
+                  </div>
+                  <span className="field-hint">
+                    Leave blank for zero-config LAN discovery and direct IP connections. Host the bundled lydesk-relay server to connect 5-character codes across the Internet.
+                  </span>
+                  {relayTest && (
+                    <div className="inline-alert" style={{ marginTop: 2 }}>
+                      {relayTest.ok
+                        ? `Relay reachable · ${relayTest.rtt_ms?.toFixed(1)} ms RTT`
+                        : `Unable to reach relay: ${relayTest.error}`}
+                    </div>
+                  )}
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>UPnP auto port-forward</strong>
+                    <small>
+                      {hostStatus?.upnp_status ?? "Automatically ask your router to forward the host port"}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enableUpnp}
+                    className={`switch ${enableUpnp ? "on" : ""}`}
+                    onClick={() => setEnableUpnp((v) => !v)}
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="settings-footer">
             <button type="button" className="btn-ghost" onClick={onClose}>
               Cancel
             </button>
             <button
               type="button"
-              className="btn-primary"
-              style={{ height: 36, padding: "0 18px" }}
-              onClick={handleSave}
+              className="btn-primary sm-btn"
+              onClick={() => void handleSave()}
               disabled={saving}
             >
-              {saving ? "Saving…" : "Save"}
+              {saving ? "Saving…" : "Save changes"}
             </button>
           </div>
         </div>
