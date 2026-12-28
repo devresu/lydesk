@@ -882,6 +882,7 @@ impl HostRuntime {
         }));
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
         let latest_frame: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
+        let latest_cursor: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
         let frame_notify = Arc::new(Notify::new());
         let curtain_slot: Arc<Mutex<Option<PrivacyCurtain>>> = Arc::new(Mutex::new(None));
 
@@ -933,6 +934,7 @@ impl HostRuntime {
         let cap_kf = force_keyframe.clone();
         let cap_inflight = in_flight.clone();
         let cap_latest = latest_frame.clone();
+        let cap_cursor = latest_cursor.clone();
         let cap_notify = frame_notify.clone();
         let cap_out_tx = out_tx.clone();
         let cap_last_ack = last_ack_time.clone();
@@ -951,9 +953,10 @@ impl HostRuntime {
                 encoder.set_adaptive(adaptive_q);
                 let mut last_q = (init_preset, init_fps, init_cap);
                 let mut last_backend = "";
-                let mut next_tick = Instant::now();
+                let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
 
                 while !cap_stop.load(Ordering::Relaxed) {
+                    let frame_start = Instant::now();
                     let backend = capturer.active_backend();
                     if backend != last_backend {
                         last_backend = backend;
@@ -991,31 +994,40 @@ impl HostRuntime {
                     let target_fps = cur_q.1.clamp(10, 60) as u64;
                     let frame_interval = Duration::from_micros(1_000_000 / target_fps);
 
-                    // Credit-based backpressure (max 2 unacked frames prevents bufferbloat!)
-                    let inflight_now = cap_inflight.load(Ordering::Acquire);
-                    if inflight_now >= 2 {
-                        let stalled = cap_last_ack
-                            .blocking_lock()
-                            .elapsed()
-                            > Duration::from_millis(500);
-                        if !stalled {
-                            std::thread::sleep(Duration::from_millis(1));
-                            continue;
-                        }
-                        cap_inflight.store(0, Ordering::Release);
-                    }
-
-                    // Capture cursor independently at frame cadence
-                    if show_cursor {
+                    // Coalesced cursor capture (at most 60 Hz; shape changes sent reliably via control queue,
+                    // position-only moves overwrite 1-slot latest_cursor so they NEVER starve video frames!)
+                    if show_cursor && last_cursor_emit.elapsed() >= Duration::from_millis(16) {
                         if let Some(cursor) = capturer.capture_cursor() {
-                            let _ = cap_out_tx.try_send(Message::CursorUpdate {
+                            last_cursor_emit = Instant::now();
+                            let has_shape = cursor.shape.is_some();
+                            let msg = Message::CursorUpdate {
                                 x_norm: cursor.x_norm,
                                 y_norm: cursor.y_norm,
                                 visible: cursor.visible,
                                 shape_id: cursor.shape_id,
                                 shape: cursor.shape,
-                            });
+                            };
+                            if has_shape {
+                                let _ = cap_out_tx.try_send(msg);
+                            } else {
+                                *cap_cursor.blocking_lock() = Some(msg);
+                                cap_notify.notify_one();
+                            }
                         }
+                    }
+
+                    // Credit-based backpressure (max 3 unacked frames keeps 60 FPS smooth even on 20 ms RTT!)
+                    let inflight_now = cap_inflight.load(Ordering::Acquire);
+                    if inflight_now >= 3 {
+                        let stalled = cap_last_ack
+                            .blocking_lock()
+                            .elapsed()
+                            > Duration::from_millis(450);
+                        if !stalled {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        cap_inflight.store(0, Ordering::Release);
                     }
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
@@ -1055,16 +1067,13 @@ impl HostRuntime {
                         }
                         Err(e) => {
                             warn!("Capture error: {e}");
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(Duration::from_millis(60));
                         }
                     }
 
-                    let now = Instant::now();
-                    next_tick += frame_interval;
-                    if next_tick > now {
-                        std::thread::sleep(next_tick - now);
-                    } else {
-                        next_tick = now;
+                    let spent = frame_start.elapsed();
+                    if frame_interval > spent {
+                        std::thread::sleep(frame_interval - spent);
                     }
                 }
                 encoder.release_buffers();
@@ -1072,34 +1081,53 @@ impl HostRuntime {
             })
             .ok();
 
-        // Spawn writer task (control messages prioritized over latest video frame!)
+        // Fair writer task: alternates control, video frame, and coalesced cursor so mouse
+        // movement can NEVER starve video frames down to low FPS!
         let wr_stop = disconnect.clone();
         let wr_latest = latest_frame.clone();
+        let wr_cursor = latest_cursor.clone();
         let wr_notify = frame_notify.clone();
         let writer_task = tokio::spawn(async move {
             loop {
                 if wr_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                // Check control queue first
+                let mut sent_any = false;
+
+                // 1) One control message (permissions, clipboard, cursor shape, disconnect, pong)
                 if let Ok(msg) = out_rx.try_recv() {
                     let is_disc = matches!(msg, Message::Disconnect { .. });
                     if writer.send(&msg).await.is_err() || is_disc {
                         wr_stop.store(true, Ordering::SeqCst);
                         break;
                     }
-                    continue;
+                    sent_any = true;
                 }
-                // Then pop latest frame if present
-                let pending = wr_latest.lock().await.take();
-                if let Some(frame_msg) = pending {
+
+                // 2) Latest video frame (guaranteed turn even under heavy cursor/control activity!)
+                let pending_frame = wr_latest.lock().await.take();
+                if let Some(frame_msg) = pending_frame {
                     if writer.send(&frame_msg).await.is_err() {
                         wr_stop.store(true, Ordering::SeqCst);
                         break;
                     }
+                    sent_any = true;
+                }
+
+                // 3) Latest coalesced cursor position
+                let pending_cur = wr_cursor.lock().await.take();
+                if let Some(cur_msg) = pending_cur {
+                    if writer.send(&cur_msg).await.is_err() {
+                        wr_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    sent_any = true;
+                }
+
+                if sent_any {
                     continue;
                 }
-                // Otherwise wait for either a control message or a fresh frame
+
                 tokio::select! {
                     biased;
                     maybe_ctrl = out_rx.recv() => {

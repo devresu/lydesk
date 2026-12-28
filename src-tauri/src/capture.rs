@@ -32,7 +32,7 @@ mod win_impl {
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
         D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
@@ -311,24 +311,64 @@ mod win_impl {
                     .cast()
                     .map_err(|e| DxgiFailure::Other(format!("Texture2D cast: {e}")))?;
 
-                self.context.CopyResource(&self.staging, &tex);
-
-                let mut mapped: D3D11_MAPPED_SUBRESOURCE = zeroed();
-                self.context
-                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| DxgiFailure::Other(format!("Map staging: {e}")))?;
-
                 let row_bytes = (self.width as usize) * 4;
                 let total = row_bytes * (self.height as usize);
                 let buffer_fresh = bgra_out.len() != total;
                 if buffer_fresh {
                     bgra_out.resize(total, 255);
                 }
+
+                // GPU partial region copy: when only a few dirty rects changed, avoid copying
+                // the entire 5.76 MB texture across PCIe/RAM!
+                let used_partial_gpu = if !force_full_copy && !buffer_fresh {
+                    if let Some(ref rects) = dirty_rects {
+                        if !rects.is_empty() && rects.len() <= 16 {
+                            for r in rects {
+                                let bx = D3D11_BOX {
+                                    left: r.x.min(self.width),
+                                    top: r.y.min(self.height),
+                                    front: 0,
+                                    right: (r.x + r.w).min(self.width),
+                                    bottom: (r.y + r.h).min(self.height),
+                                    back: 1,
+                                };
+                                if bx.right > bx.left && bx.bottom > bx.top {
+                                    self.context.CopySubresourceRegion(
+                                        &self.staging,
+                                        0,
+                                        bx.left,
+                                        bx.top,
+                                        0,
+                                        &tex,
+                                        0,
+                                        Some(&bx),
+                                    );
+                                }
+                            }
+                            true
+                        } else {
+                            self.context.CopyResource(&self.staging, &tex);
+                            false
+                        }
+                    } else {
+                        self.context.CopyResource(&self.staging, &tex);
+                        false
+                    }
+                } else {
+                    self.context.CopyResource(&self.staging, &tex);
+                    false
+                };
+
+                let mut mapped: D3D11_MAPPED_SUBRESOURCE = zeroed();
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| DxgiFailure::Other(format!("Map staging: {e}")))?;
+
                 let src_base = mapped.pData as *const u8;
                 let pitch = mapped.RowPitch as usize;
 
-                // Copy ONLY hardware dirty rectangles when buffer is already seeded!
-                if !force_full_copy && !buffer_fresh {
+                // Copy ONLY hardware dirty rectangles into bgra_out when buffer is already seeded!
+                if used_partial_gpu || (!force_full_copy && !buffer_fresh) {
                     if let Some(ref rects) = dirty_rects {
                         for r in rects {
                             let x_off = (r.x as usize) * 4;

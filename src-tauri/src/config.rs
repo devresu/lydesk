@@ -38,7 +38,7 @@ pub struct AppConfig {
     pub resolution_cap: u16,
     #[serde(default = "default_capture_mode")]
     pub capture_mode: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub low_ram_mode: bool,
     #[serde(default = "default_true")]
     pub adaptive_quality: bool,
@@ -84,7 +84,7 @@ impl Default for AppConfig {
             default_fps: default_fps(),
             resolution_cap: default_res_cap(),
             capture_mode: default_capture_mode(),
-            low_ram_mode: true,
+            low_ram_mode: false,
             adaptive_quality: true,
             show_remote_cursor: true,
             recent_connections: Vec::new(),

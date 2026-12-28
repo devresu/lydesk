@@ -292,7 +292,7 @@ impl ViewerRuntime {
         let ui_out = out_tx.clone();
         let ui_task = tokio::spawn(async move {
             let mut pending_move: Option<(u16, u16)> = None;
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(4));
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(8));
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {

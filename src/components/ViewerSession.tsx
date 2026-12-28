@@ -22,7 +22,12 @@ import {
   Shield,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { domKeyToWinVk, RemoteCursorState, StreamClient } from "../lib/streamClient";
+import {
+  domKeyToWinVk,
+  RemoteCursorMove,
+  RemoteCursorShape,
+  StreamClient,
+} from "../lib/streamClient";
 import type {
   FileTransferProgress,
   StreamPreset,
@@ -63,6 +68,17 @@ export function ViewerSessionView({
   const localCursorRef = useRef<HTMLDivElement>(null);
   const hostCursorRef = useRef<HTMLDivElement>(null);
   const lastLocalMoveAtRef = useRef<number>(0);
+  const lastSentMoveAtRef = useRef<number>(0);
+  const lastSentCoordsRef = useRef<[number, number]>([-1, -1]);
+  const lastHostMoveRef = useRef<RemoteCursorMove | null>(null);
+  const cachedRectsRef = useRef<{
+    cw: number;
+    ch: number;
+    cl: number;
+    ct: number;
+    wl: number;
+    wt: number;
+  }>({ cw: 0, ch: 0, cl: 0, ct: 0, wl: 0, wt: 0 });
   const hideTimerRef = useRef<number | null>(null);
 
   const [fitMode, setFitMode] = useState<"fit" | "actual">("fit");
@@ -72,8 +88,7 @@ export function ViewerSessionView({
   const [showStats, setShowStats] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canvasRes, setCanvasRes] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const [hostCursor, setHostCursor] = useState<RemoteCursorState | null>(null);
-  const [hostMovingActive, setHostMovingActive] = useState(false);
+  const [hostShape, setHostShape] = useState<RemoteCursorShape | null>(null);
   const [localInside, setLocalInside] = useState(false);
   const [cursorMode, setCursorMode] = useState<CursorMode>("both");
   const [showCursorLabels, setShowCursorLabels] = useState(true);
@@ -92,30 +107,61 @@ export function ViewerSessionView({
     }, 2400);
   }
 
-  // Update host cursor DOM transform directly (zero layout thrash, silky 60 FPS)
-  function positionHostCursor(cur: RemoteCursorState | null) {
-    const el = hostCursorRef.current;
+  // Recompute cached DOM rects ONLY on resize/layout change (zero reflow during mouse moves!)
+  function refreshCachedRects() {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
-    if (!el || !canvas || !wrap || !cur || !cur.visible) {
+    if (!canvas || !wrap) return;
+    const c = canvas.getBoundingClientRect();
+    const w = wrap.getBoundingClientRect();
+    cachedRectsRef.current = {
+      cw: c.width,
+      ch: c.height,
+      cl: c.left,
+      ct: c.top,
+      wl: w.left,
+      wt: w.top,
+    };
+  }
+
+  // Update host cursor DOM transform directly from cached rects (0 React re-renders, 0 reflow!)
+  function positionHostCursor(cur: RemoteCursorMove | null) {
+    const el = hostCursorRef.current;
+    if (!el || !cur || !cur.visible) {
       if (el) el.style.opacity = "0";
       return;
     }
-    const rect = canvas.getBoundingClientRect();
-    const wRect = wrap.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const r = cachedRectsRef.current;
+    if (r.cw <= 0 || r.ch <= 0) {
+      refreshCachedRects();
+    }
+    const rc = cachedRectsRef.current;
+    if (rc.cw <= 0 || rc.ch <= 0) return;
 
-    const hx = cur.dataUrl ? cur.hotspotX : 2;
-    const hy = cur.dataUrl ? cur.hotspotY : 2;
-    const x = rect.left - wRect.left + (cur.xNorm / 65535) * rect.width - hx;
-    const y = rect.top - wRect.top + (cur.yNorm / 65535) * rect.height - hy;
+    const x = rc.cl - rc.wl + (cur.xNorm / 65535) * rc.cw - cur.hotspotX;
+    const y = rc.ct - rc.wt + (cur.yNorm / 65535) * rc.ch - cur.hotspotY;
     el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
     el.style.opacity = "1";
   }
 
   useEffect(() => {
-    positionHostCursor(hostCursor);
-  }, [hostCursor, canvasRes, fitMode, isFullscreen, cursorMode]);
+    refreshCachedRects();
+    const ro = new ResizeObserver(() => {
+      refreshCachedRects();
+      positionHostCursor(lastHostMoveRef.current);
+    });
+    if (canvasRef.current) ro.observe(canvasRef.current);
+    if (wrapRef.current) ro.observe(wrapRef.current);
+    const onWinResize = () => {
+      refreshCachedRects();
+      positionHostCursor(lastHostMoveRef.current);
+    };
+    window.addEventListener("resize", onWinResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", onWinResize);
+    };
+  }, [canvasRes, fitMode, isFullscreen, cursorMode]);
 
   useEffect(() => {
     if (session.curtain_error) {
@@ -131,15 +177,23 @@ export function ViewerSessionView({
 
     const client = new StreamClient(
       canvas,
-      (w, h) => setCanvasRes({ w, h }),
-      (c) => {
-        setHostCursor(c);
-        positionHostCursor(c);
-        // Highlight host cursor when host user moves it independently of our pointer
+      (w, h) => {
+        setCanvasRes({ w, h });
+        window.requestAnimationFrame(() => refreshCachedRects());
+      },
+      (shape) => {
+        setHostShape(shape);
+      },
+      (move) => {
+        lastHostMoveRef.current = move;
+        positionHostCursor(move);
+        // Pulse host cursor ring purely via classList (zero React re-renders!)
         if (performance.now() - lastLocalMoveAtRef.current > 180) {
-          setHostMovingActive(true);
+          hostCursorRef.current?.classList.add("active-pulse");
           if (hostPulseTimer) window.clearTimeout(hostPulseTimer);
-          hostPulseTimer = window.setTimeout(() => setHostMovingActive(false), 700);
+          hostPulseTimer = window.setTimeout(() => {
+            hostCursorRef.current?.classList.remove("active-pulse");
+          }, 650);
         }
       }
     );
@@ -194,12 +248,14 @@ export function ViewerSessionView({
   }
 
   function normalizedCoords(clientX: number, clientY: number): [number, number] | null {
-    const canvas = canvasRef.current;
-    if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const r = cachedRectsRef.current;
+    if (r.cw <= 0 || r.ch <= 0) {
+      refreshCachedRects();
+    }
+    const rc = cachedRectsRef.current;
+    if (rc.cw <= 0 || rc.ch <= 0) return null;
+    const nx = Math.max(0, Math.min(1, (clientX - rc.cl) / rc.cw));
+    const ny = Math.max(0, Math.min(1, (clientY - rc.ct) / rc.ch));
     return [Math.round(nx * 65535), Math.round(ny * 65535)];
   }
 
@@ -215,19 +271,26 @@ export function ViewerSessionView({
   }
 
   function handleCanvasMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
-    // Move our zero-latency local cursor directly via GPU transform (0 ms lag!)
-    const wrap = wrapRef.current;
+    // Move our zero-latency local cursor directly via GPU transform (0 ms lag, 0 reflow!)
+    const rc = cachedRectsRef.current;
     const lc = localCursorRef.current;
-    if (wrap && lc) {
-      const wRect = wrap.getBoundingClientRect();
-      const lx = e.clientX - wRect.left;
-      const ly = e.clientY - wRect.top;
+    if (lc) {
+      const lx = e.clientX - rc.wl;
+      const ly = e.clientY - rc.wt;
       lc.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
     }
     if (!canSendInput) return;
-    lastLocalMoveAtRef.current = performance.now();
+    const now = performance.now();
+    lastLocalMoveAtRef.current = now;
+    // Coalesce outgoing network mouse packets to ~125 Hz (8 ms) so gaming mice never saturate the stream
+    if (now - lastSentMoveAtRef.current < 8) return;
     const c = normalizedCoords(e.clientX, e.clientY);
-    if (c) streamRef.current?.sendMouseMove(c[0], c[1]);
+    if (!c) return;
+    const prev = lastSentCoordsRef.current;
+    if (c[0] === prev[0] && c[1] === prev[1]) return;
+    lastSentMoveAtRef.current = now;
+    lastSentCoordsRef.current = c;
+    streamRef.current?.sendMouseMove(c[0], c[1]);
   }
 
   function handleCanvasMouseDown(e: React.MouseEvent<HTMLCanvasElement>) {
@@ -363,7 +426,7 @@ export function ViewerSessionView({
     await onDisconnect();
   }
 
-  const showHostCursorEl = cursorMode !== "local" && Boolean(hostCursor?.visible) && !localHidden;
+  const showHostCursorEl = cursorMode !== "local" && Boolean(hostShape?.visible) && !localHidden;
   const showLocalCursorEl =
     cursorMode !== "host" && localInside && canSendInput && !localHidden;
   const hideBrowserCursor =
@@ -406,18 +469,18 @@ export function ViewerSessionView({
         {/* Cursor #1: Main user (Host sharing their screen) */}
         <div
           ref={hostCursorRef}
-          className={`dual-cursor host-cursor ${hostMovingActive ? "active-pulse" : ""}`}
+          className="dual-cursor host-cursor"
           style={{
             opacity: showHostCursorEl ? 1 : 0,
             display: cursorMode === "local" || localHidden ? "none" : "block",
           }}
         >
-          {hostCursor?.dataUrl ? (
+          {hostShape?.dataUrl ? (
             <img
-              src={hostCursor.dataUrl}
+              src={hostShape.dataUrl}
               alt=""
-              width={hostCursor.width}
-              height={hostCursor.height}
+              width={hostShape.width}
+              height={hostShape.height}
               draggable={false}
             />
           ) : (

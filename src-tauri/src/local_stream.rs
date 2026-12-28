@@ -31,6 +31,7 @@ pub enum UiStreamEvent {
 struct OutboundMailbox {
     controls: VecDeque<Vec<u8>>,
     latest_frame: Option<Vec<u8>>,
+    latest_cursor: Option<Vec<u8>>,
 }
 
 struct MailboxHandle {
@@ -48,7 +49,7 @@ impl MailboxHandle {
 
     async fn push_control(&self, bytes: Vec<u8>) {
         let mut q = self.queue.lock().await;
-        if q.controls.len() >= 4 {
+        if q.controls.len() >= 8 {
             q.controls.pop_front();
         }
         q.controls.push_back(bytes);
@@ -63,16 +64,27 @@ impl MailboxHandle {
         self.notify.notify_one();
     }
 
+    async fn set_cursor(&self, bytes: Vec<u8>) {
+        let mut q = self.queue.lock().await;
+        q.latest_cursor = Some(bytes);
+        drop(q);
+        self.notify.notify_one();
+    }
+
     async fn pop_next(&self) -> Vec<u8> {
         loop {
             let notified = self.notify.notified();
             {
                 let mut q = self.queue.lock().await;
+                // Prioritize video frames ahead of position-only cursor updates so mouse spam never starves FPS!
                 if let Some(ctrl) = q.controls.pop_front() {
                     return ctrl;
                 }
                 if let Some(frame) = q.latest_frame.take() {
                     return frame;
+                }
+                if let Some(cur) = q.latest_cursor.take() {
+                    return cur;
                 }
             }
             notified.await;
@@ -206,7 +218,11 @@ impl LocalStreamServer {
             None => buf.push(0),
         }
         if let Some(mb) = self.out_slot.lock().await.clone() {
-            mb.push_control(buf).await;
+            if shape.is_some() {
+                mb.push_control(buf).await;
+            } else {
+                mb.set_cursor(buf).await;
+            }
         }
     }
 

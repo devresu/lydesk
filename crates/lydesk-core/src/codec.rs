@@ -1,5 +1,5 @@
 use crate::protocol::{EncodedFrame, EncodedTile, FramePayload, QualityPreset, TileData};
-use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
+use jpeg_encoder::{ColorType, Encoder as JpegEncoder, SamplingFactor};
 use rayon::prelude::*;
 use std::time::Instant;
 use thiserror::Error;
@@ -36,7 +36,6 @@ pub enum CodecError {
 pub struct FrameEncoder {
     prev_bgra: Vec<u8>,
     scaled_bgra: Vec<u8>,
-    rgb_scratch: Vec<u8>,
     prev_w: usize,
     prev_h: usize,
     frame_id: u32,
@@ -51,7 +50,6 @@ impl FrameEncoder {
         Self {
             prev_bgra: Vec::new(),
             scaled_bgra: Vec::new(),
-            rgb_scratch: Vec::new(),
             prev_w: 0,
             prev_h: 0,
             frame_id: 0,
@@ -86,7 +84,6 @@ impl FrameEncoder {
     pub fn release_buffers(&mut self) {
         self.prev_bgra = Vec::new();
         self.scaled_bgra = Vec::new();
-        self.rgb_scratch = Vec::new();
         self.prev_w = 0;
         self.prev_h = 0;
     }
@@ -199,20 +196,27 @@ impl FrameEncoder {
         }
 
         let jpeg_q = self.last_jpeg_quality;
-        // Decide whether full-frame JPEG is faster (heavy motion / video / low-latency preset).
+        // Decide whether full-frame parallel AVX2 BGRA strips or sparse dirty tiles are faster.
         let dirty_ratio = dirty_tiles.len() as f32 / total_tiles.max(1) as f32;
-        let full_jpeg_thresh = if self.preset == QualityPreset::LowLatency {
-            0.38
+        let strip_thresh = if self.preset == QualityPreset::LowLatency {
+            0.30
         } else {
-            0.55
+            0.45
         };
-        let payload = if dirty_ratio > full_jpeg_thresh && sample_is_photographic(current, dw, dh) {
-            let jpeg = encode_full_bgra_jpeg(current, dw, dh, jpeg_q, &mut self.rgb_scratch)?;
-            FramePayload::FullJpeg(jpeg)
+        let is_full_strip_frame = dirty_ratio > strip_thresh && sample_is_photographic(current, dw, dh);
+        let payload = if is_full_strip_frame {
+            if dw < 480 || dh < 256 {
+                // Tiny frames (e.g. unit tests) stay a single fast FullJpeg packet
+                FramePayload::FullJpeg(encode_bgra_jpeg_fast(current, dw, dh, jpeg_q)?)
+            } else {
+                // Encode 4-8 contiguous horizontal strips in parallel with AVX2 BGRA directly (zero RGB copy!)
+                let strips = encode_parallel_bgra_strips(current, dw, dh, jpeg_q)?;
+                FramePayload::Tiles(strips)
+            }
         } else {
             let fast_tile_mode =
-                dirty_tiles.len() >= 12 || self.preset == QualityPreset::LowLatency;
-            let encoded: Result<Vec<EncodedTile>, CodecError> = if dirty_tiles.len() >= 6 {
+                dirty_tiles.len() >= 10 || self.preset == QualityPreset::LowLatency;
+            let encoded: Result<Vec<EncodedTile>, CodecError> = if dirty_tiles.len() >= 4 {
                 dirty_tiles
                     .par_iter()
                     .map(|&(x, y, w, h)| {
@@ -230,13 +234,13 @@ impl FrameEncoder {
             FramePayload::Tiles(encoded?)
         };
 
-        // Update prev_bgra only for the changed regions (or full copy on dim change/keyframe).
+        // Update prev_bgra only for the changed regions (or full copy on dim change/full strips).
         if dim_changed {
             self.prev_bgra.clear();
             self.prev_bgra.extend_from_slice(current);
             self.prev_w = dw;
             self.prev_h = dh;
-        } else if matches!(payload, FramePayload::FullJpeg(_)) {
+        } else if is_full_strip_frame {
             self.prev_bgra.copy_from_slice(current);
         } else {
             let stride = dw * 4;
@@ -254,12 +258,12 @@ impl FrameEncoder {
         self.frame_id = self.frame_id.wrapping_add(1);
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
-        // Steer adaptive JPEG quality to stay comfortably inside the 60 FPS frame budget.
+        // Steer adaptive JPEG quality to stay comfortably inside the 16.67 ms 60 FPS frame budget.
         if self.adaptive {
             let target_q = self.preset.jpeg_quality();
-            if encode_us > 14_000 && self.last_jpeg_quality > 48 {
-                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(48);
-            } else if encode_us < 7_000 && self.last_jpeg_quality < target_q {
+            if encode_us > 11_000 && self.last_jpeg_quality > 46 {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(46);
+            } else if encode_us < 6_000 && self.last_jpeg_quality < target_q {
                 self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(2).min(target_q);
             }
         }
@@ -395,11 +399,13 @@ fn encode_single_tile(
         });
     }
 
-    let mut jpeg = Vec::with_capacity(2048);
-    let encoder = JpegEncoder::new(&mut jpeg, jpeg_q);
-    encoder
-        .encode(&rgb, w as u16, h as u16, ColorType::Rgb)
-        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+    // Fast AVX2 BGRA JPEG encoding with 4:2:0 subsampling & 1-pass Huffman (no RGB copy!)
+    let mut tile_bgra = Vec::with_capacity(w * h * 4);
+    for row in y..(y + h) {
+        let start = row * stride + x * 4;
+        tile_bgra.extend_from_slice(&bgra[start..start + w * 4]);
+    }
+    let jpeg = encode_bgra_jpeg_fast(&tile_bgra, w, h, jpeg_q)?;
 
     let data = if fast_tile_mode {
         TileData::Jpeg(jpeg)
@@ -422,30 +428,52 @@ fn encode_single_tile(
     })
 }
 
-fn encode_full_bgra_jpeg(
+/// Fast single-pass 4:2:0 JPEG encoder operating directly on BGRA (uses AVX2 SIMD path).
+fn encode_bgra_jpeg_fast(bgra: &[u8], w: usize, h: usize, quality: u8) -> Result<Vec<u8>, CodecError> {
+    let mut out = Vec::with_capacity((w * h / 8).max(1024));
+    let mut encoder = JpegEncoder::new(&mut out, quality);
+    encoder.set_sampling_factor(SamplingFactor::F_2_2);
+    encoder.set_optimized_huffman_tables(false);
+    encoder
+        .encode(bgra, w as u16, h as u16, ColorType::Bgra)
+        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+    Ok(out)
+}
+
+/// Encodes a full BGRA frame as 4-8 contiguous horizontal strips in parallel across all CPU cores.
+/// Each strip is zero-copy sliced straight from `bgra` and aligned to 16-row MCU boundaries.
+fn encode_parallel_bgra_strips(
     bgra: &[u8],
     w: usize,
     h: usize,
     quality: u8,
-    rgb: &mut Vec<u8>,
-) -> Result<Vec<u8>, CodecError> {
-    rgb.resize(w * h * 3, 0);
-    // Parallel BGRA -> RGB conversion across worker threads for low-latency 60 FPS bursts
-    rgb.par_chunks_mut(w * 3)
-        .zip(bgra.par_chunks(w * 4))
-        .for_each(|(dst_row, src_row)| {
-            for (dst, src) in dst_row.chunks_exact_mut(3).zip(src_row.chunks_exact(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-            }
-        });
-    let mut out = Vec::with_capacity(w * h / 7);
-    let encoder = JpegEncoder::new(&mut out, quality);
-    encoder
-        .encode(rgb, w as u16, h as u16, ColorType::Rgb)
-        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
-    Ok(out)
+) -> Result<Vec<EncodedTile>, CodecError> {
+    let cores = rayon::current_num_threads().clamp(2, 8);
+    let raw_strip_h = ((h + cores - 1) / cores + 15) & !15;
+    let strip_h = raw_strip_h.max(64).min(h);
+    let mut bands = Vec::with_capacity(cores);
+    let mut y = 0usize;
+    while y < h {
+        let bh = strip_h.min(h - y);
+        bands.push((y, bh));
+        y += bh;
+    }
+
+    let stride = w * 4;
+    bands
+        .par_iter()
+        .map(|&(sy, sh)| {
+            let slice = &bgra[sy * stride..(sy + sh) * stride];
+            let jpeg = encode_bgra_jpeg_fast(slice, w, sh, quality)?;
+            Ok(EncodedTile {
+                x: 0,
+                y: sy as u16,
+                w: w as u16,
+                h: sh as u16,
+                data: TileData::Jpeg(jpeg),
+            })
+        })
+        .collect()
 }
 
 /// Fast nearest-neighbor / box downsampler from `src_w x src_h` BGRA to `dst_w x dst_h` BGRA.

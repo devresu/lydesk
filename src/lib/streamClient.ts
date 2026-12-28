@@ -1,6 +1,4 @@
-export interface RemoteCursorState {
-  xNorm: number;
-  yNorm: number;
+export interface RemoteCursorShape {
   visible: boolean;
   shapeId: number;
   dataUrl: string | null;
@@ -8,6 +6,14 @@ export interface RemoteCursorState {
   hotspotY: number;
   width: number;
   height: number;
+}
+
+export interface RemoteCursorMove {
+  xNorm: number;
+  yNorm: number;
+  visible: boolean;
+  hotspotX: number;
+  hotspotY: number;
 }
 
 interface CursorShapeCacheEntry {
@@ -21,15 +27,21 @@ interface CursorShapeCacheEntry {
 /**
  * Zero-JSON binary WebSocket client connecting the React viewer `<canvas>` directly
  * to the authenticated Rust loopback stream server (`127.0.0.1:<port>?token=...`).
+ *
+ * Splits `onCursorMove` (high-frequency DOM transform, zero React re-render) from
+ * `onCursorShape` (fires only when cursor visibility or bitmap actually changes).
+ * Coalesces busy tile-JPEG batches with latest-wins drop semantics for flat low latency.
  */
 export class StreamClient {
   private ws: WebSocket | null = null;
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private onResolution: (w: number, h: number) => void;
-  private onCursor: (cursor: RemoteCursorState) => void;
+  private onCursorShape: (shape: RemoteCursorShape) => void;
+  private onCursorMove: (move: RemoteCursorMove) => void;
   private cursorCache = new Map<number, CursorShapeCacheEntry>();
   private currentCursorShape: CursorShapeCacheEntry | null = null;
+  private lastShapeKey = "";
   private closed = false;
   private decodingBusy = false;
   private pendingFullJpeg: {
@@ -38,13 +50,15 @@ export class StreamClient {
     height: number;
     bytes: Uint8Array;
   } | null = null;
+  private pendingTileBatch: ArrayBuffer | null = null;
   private frameWidth = 0;
   private frameHeight = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
     onResolution: (w: number, h: number) => void,
-    onCursor: (cursor: RemoteCursorState) => void
+    onCursorShape: (shape: RemoteCursorShape) => void,
+    onCursorMove: (move: RemoteCursorMove) => void
   ) {
     this.canvas = canvas;
     const ctx = canvas.getContext("2d", {
@@ -57,9 +71,10 @@ export class StreamClient {
     }
     this.ctx = ctx;
     this.ctx.imageSmoothingEnabled = true;
-    this.ctx.imageSmoothingQuality = "high";
+    this.ctx.imageSmoothingQuality = "low";
     this.onResolution = onResolution;
-    this.onCursor = onCursor;
+    this.onCursorShape = onCursorShape;
+    this.onCursorMove = onCursorMove;
   }
 
   connect(port: number, token: string, onOpen?: () => void): void {
@@ -77,7 +92,7 @@ export class StreamClient {
       }
     };
     ws.onerror = () => {
-      // Errors are surfaced via the Tauri session state events
+      // Errors are surfaced via Tauri session state events
     };
     this.ws = ws;
   }
@@ -85,6 +100,7 @@ export class StreamClient {
   close(): void {
     this.closed = true;
     this.pendingFullJpeg = null;
+    this.pendingTileBatch = null;
     if (this.ws) {
       try {
         this.ws.close();
@@ -123,7 +139,8 @@ export class StreamClient {
       const height = view.getUint16(7, true);
       const jpegBytes = new Uint8Array(buffer, 13);
       if (this.decodingBusy) {
-        // Keep only newest frame if decoder is busy (zero lag buildup!)
+        // Latest-wins: drop stale pending tile/JPEG frame so latency never builds up
+        this.pendingTileBatch = null;
         this.pendingFullJpeg = { frameId, width, height, bytes: jpegBytes.slice() };
         return;
       }
@@ -132,79 +149,13 @@ export class StreamClient {
     }
 
     if (tag === 0x02 && buffer.byteLength >= 17) {
-      const frameId = view.getUint32(1, true);
-      const width = view.getUint16(5, true);
-      const height = view.getUint16(7, true);
-      const count = view.getUint32(13, true);
-      this.ensureSize(width, height);
-      const t0 = performance.now();
-      let off = 17;
-      const u8 = new Uint8Array(buffer);
-      const jpegJobs: Promise<void>[] = [];
-
-      for (let i = 0; i < count; i++) {
-        if (off + 9 > buffer.byteLength) break;
-        const x = view.getUint16(off, true);
-        const y = view.getUint16(off + 2, true);
-        const w = view.getUint16(off + 4, true);
-        const h = view.getUint16(off + 6, true);
-        const kind = view.getUint8(off + 8);
-        off += 9;
-
-        if (kind === 0) {
-          if (off + 3 > buffer.byteLength) break;
-          const r = u8[off];
-          const g = u8[off + 1];
-          const b = u8[off + 2];
-          off += 3;
-          this.ctx.fillStyle = `rgb(${r},${g},${b})`;
-          this.ctx.fillRect(x, y, w, h);
-        } else if (kind === 1) {
-          if (off + 4 > buffer.byteLength) break;
-          const len = view.getUint32(off, true);
-          off += 4;
-          if (off + len > buffer.byteLength) break;
-          const expected = w * h * 4;
-          if (len === expected) {
-            const slice = new Uint8ClampedArray(buffer, off, len);
-            const imgData = new ImageData(slice, w, h);
-            this.ctx.putImageData(imgData, x, y);
-          }
-          off += len;
-        } else if (kind === 2) {
-          if (off + 4 > buffer.byteLength) break;
-          const len = view.getUint32(off, true);
-          off += 4;
-          if (off + len > buffer.byteLength) break;
-          const copy = u8.slice(off, off + len);
-          off += len;
-          const blob = new Blob([copy], { type: "image/jpeg" });
-          const tx = x;
-          const ty = y;
-          const tw = w;
-          const th = h;
-          jpegJobs.push(
-            createImageBitmap(blob).then((bmp) => {
-              if (!this.closed) {
-                this.ctx.drawImage(bmp, tx, ty, tw, th);
-              }
-              bmp.close();
-            }).catch(() => {
-              // ignore malformed tile
-            })
-          );
-        }
+      if (this.decodingBusy) {
+        // Only hold the newest tile batch while Chromium finishes decoding current frame
+        this.pendingFullJpeg = null;
+        this.pendingTileBatch = buffer;
+        return;
       }
-
-      if (jpegJobs.length > 0) {
-        void Promise.all(jpegJobs).then(() => {
-          const decodeUs = Math.round((performance.now() - t0) * 1000);
-          this.sendFrameAck(frameId, decodeUs);
-        });
-      } else {
-        const decodeUs = Math.round((performance.now() - t0) * 1000);
-        this.sendFrameAck(frameId, decodeUs);
-      }
+      this.decodeAndDrawTiles(buffer);
       return;
     }
 
@@ -248,18 +199,140 @@ export class StreamClient {
       }
 
       const sh = shapeId !== 0 ? this.currentCursorShape : null;
-      this.onCursor({
+      const shapeKey = `${visible ? 1 : 0}:${shapeId}:${sh ? 1 : 0}`;
+      if (shapeKey !== this.lastShapeKey) {
+        this.lastShapeKey = shapeKey;
+        this.onCursorShape({
+          visible,
+          shapeId,
+          dataUrl: sh?.dataUrl ?? null,
+          hotspotX: sh?.hotspotX ?? 2,
+          hotspotY: sh?.hotspotY ?? 2,
+          width: sh?.width ?? 20,
+          height: sh?.height ?? 22,
+        });
+      }
+
+      // High-frequency pure DOM transform (zero React re-renders!)
+      this.onCursorMove({
         xNorm,
         yNorm,
         visible,
-        shapeId,
-        dataUrl: sh?.dataUrl ?? null,
-        hotspotX: sh?.hotspotX ?? 0,
-        hotspotY: sh?.hotspotY ?? 0,
-        width: sh?.width ?? 0,
-        height: sh?.height ?? 0,
+        hotspotX: sh?.hotspotX ?? 2,
+        hotspotY: sh?.hotspotY ?? 2,
       });
     }
+  }
+
+  private decodeAndDrawTiles(buffer: ArrayBuffer): void {
+    const view = new DataView(buffer);
+    const frameId = view.getUint32(1, true);
+    const width = view.getUint16(5, true);
+    const height = view.getUint16(7, true);
+    const count = view.getUint32(13, true);
+    this.ensureSize(width, height);
+    const t0 = performance.now();
+    let off = 17;
+    const u8 = new Uint8Array(buffer);
+
+    const solids: Array<[number, number, number, number, number, number, number]> = [];
+    const raws: Array<[number, number, number, number, number, number]> = [];
+    const jpegMeta: Array<{
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      promise: Promise<ImageBitmap | null>;
+    }> = [];
+
+    for (let i = 0; i < count; i++) {
+      if (off + 9 > buffer.byteLength) break;
+      const x = view.getUint16(off, true);
+      const y = view.getUint16(off + 2, true);
+      const w = view.getUint16(off + 4, true);
+      const h = view.getUint16(off + 6, true);
+      const kind = view.getUint8(off + 8);
+      off += 9;
+
+      if (kind === 0) {
+        if (off + 3 > buffer.byteLength) break;
+        solids.push([x, y, w, h, u8[off], u8[off + 1], u8[off + 2]]);
+        off += 3;
+      } else if (kind === 1) {
+        if (off + 4 > buffer.byteLength) break;
+        const len = view.getUint32(off, true);
+        off += 4;
+        if (off + len > buffer.byteLength) break;
+        raws.push([x, y, w, h, off, len]);
+        off += len;
+      } else if (kind === 2) {
+        if (off + 4 > buffer.byteLength) break;
+        const len = view.getUint32(off, true);
+        off += 4;
+        if (off + len > buffer.byteLength) break;
+        const copy = u8.slice(off, off + len);
+        off += len;
+        const blob = new Blob([copy], { type: "image/jpeg" });
+        jpegMeta.push({
+          x,
+          y,
+          w,
+          h,
+          promise: createImageBitmap(blob).catch(() => null),
+        });
+      }
+    }
+
+    // Fast path: pure Solid/LZ4 tile delta (zero async decode, paints in <0.2 ms!)
+    if (jpegMeta.length === 0) {
+      for (const [x, y, w, h, r, g, b] of solids) {
+        this.ctx.fillStyle = `rgb(${r},${g},${b})`;
+        this.ctx.fillRect(x, y, w, h);
+      }
+      for (const [x, y, w, h, dOff, len] of raws) {
+        if (len === w * h * 4) {
+          this.ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer, dOff, len), w, h), x, y);
+        }
+      }
+      this.sendFrameAck(frameId, Math.round((performance.now() - t0) * 1000));
+      return;
+    }
+
+    // Parallel multi-core strip/tile JPEG decode, painted atomically (zero tearing!)
+    this.decodingBusy = true;
+    void Promise.all(jpegMeta.map((j) => j.promise))
+      .then((bitmaps) => {
+        if (!this.closed) {
+          for (const [x, y, w, h, r, g, b] of solids) {
+            this.ctx.fillStyle = `rgb(${r},${g},${b})`;
+            this.ctx.fillRect(x, y, w, h);
+          }
+          for (const [x, y, w, h, dOff, len] of raws) {
+            if (len === w * h * 4) {
+              this.ctx.putImageData(
+                new ImageData(new Uint8ClampedArray(buffer, dOff, len), w, h),
+                x,
+                y
+              );
+            }
+          }
+          for (let i = 0; i < jpegMeta.length; i++) {
+            const bmp = bitmaps[i];
+            if (bmp) {
+              const m = jpegMeta[i];
+              this.ctx.drawImage(bmp, m.x, m.y, m.w, m.h);
+              bmp.close();
+            }
+          }
+        } else {
+          for (const bmp of bitmaps) bmp?.close();
+        }
+        this.sendFrameAck(frameId, Math.round((performance.now() - t0) * 1000));
+      })
+      .finally(() => {
+        this.decodingBusy = false;
+        this.flushPending();
+      });
   }
 
   private async decodeAndDrawFullJpeg(
@@ -280,17 +353,25 @@ export class StreamClient {
         this.ctx.drawImage(bmp, 0, 0, width, height);
       }
       bmp.close();
-      const decodeUs = Math.round((performance.now() - t0) * 1000);
-      this.sendFrameAck(frameId, decodeUs);
+      this.sendFrameAck(frameId, Math.round((performance.now() - t0) * 1000));
     } catch {
       // ignore corrupted frame
     } finally {
       this.decodingBusy = false;
+      this.flushPending();
+    }
+  }
+
+  private flushPending(): void {
+    if (this.closed) return;
+    if (this.pendingFullJpeg) {
       const next = this.pendingFullJpeg;
-      if (next && !this.closed) {
-        this.pendingFullJpeg = null;
-        void this.decodeAndDrawFullJpeg(next.frameId, next.width, next.height, next.bytes);
-      }
+      this.pendingFullJpeg = null;
+      void this.decodeAndDrawFullJpeg(next.frameId, next.width, next.height, next.bytes);
+    } else if (this.pendingTileBatch) {
+      const nextBuf = this.pendingTileBatch;
+      this.pendingTileBatch = null;
+      this.decodeAndDrawTiles(nextBuf);
     }
   }
 

@@ -15,7 +15,7 @@ Ultra-fast, end-to-end encrypted peer-to-peer remote desktop written in **Rust**
   - Zero-JSON authenticated loopback binary WebSocket bridge to the `<canvas>`
 - **Real End-to-End Security:** Ephemeral **X25519** key exchange, stretched code-bound mutual authentication, optional salted **unattended passcode**, **ChaCha20-Poly1305** AEAD encryption, per-IP brute-force rate limiting, interactive approval prompt, safe key/button auto-release on disconnect, and global kill hotkey (`Ctrl+Alt+Shift+Q`).
 - **Dual Cursors & Bottom Command Dock (v1.3.0):** See **both** pointers while controlling—your zero-latency white controller cursor (`You`) and the host user's real Windows cursor (`HostName`, pulsing when moved independently)—plus a sleek floating bottom command dock with **Hide Screen** (local blur `Ctrl+Shift+B` or real Windows `WDA_EXCLUDEFROMCAPTURE` host monitor blanking), **Control / Pause**, **2 Cursors** switcher & name tags, **Display Switcher**, **Quality**, **Fit / 1:1**, **Shortcuts**, **Send File**, **Save Screenshot (PNG)**, **Stats HUD** (top-left), **Fullscreen (`F11`)**, and **End**.
-- **Measured Footprint (Windows 11, Intel HD 620, 1600×900):** ~**90.6 MB** total working set (`LyDesk.exe` itself **5.1 MB**), **10.38 ms** DXGI capture, **13.79 ms** keyframe encode (`111.3 KB`), **0.67 ms** UI delta (`3.1 KB`).
+- **Measured Performance (v1.4.0, Windows 11, Intel HD 620, 1600×900):** Parallel AVX2 BGRA strip encoding hits **13.67 ms** on Fast/Low-Latency keyframes (2.8× faster than v1.3.0) and **1.83 ms** on dirty-rect deltas; DXGI uses `CopySubresourceRegion` GPU partial copies; viewer dual cursors run with zero React re-renders and zero layout reflows.
 
 ## Connecting Two Computers
 

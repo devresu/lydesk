@@ -40,7 +40,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   default_fps: 60,
   resolution_cap: 1600,
   capture_mode: "auto",
-  low_ram_mode: true,
+  low_ram_mode: false,
   adaptive_quality: true,
   show_remote_cursor: true,
   recent_connections: [],
@@ -340,7 +340,7 @@ export default function App() {
             {memLabel}
           </button>
           <span className="footer-dot">·</span>
-          <span>LYD1 Hybrid · v1.3.0</span>
+          <span>LYD1 Hybrid · v1.4.0</span>
         </div>
       </footer>
 
