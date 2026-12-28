@@ -3,7 +3,7 @@ use crate::config::AppConfig;
 use crate::local_stream::{LocalStreamServer, UiStreamEvent};
 use crate::memory::trim_tree_working_set;
 use lydesk_core::discovery::{bind_discovery_socket, send_query, PeerRegistry};
-use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
+use lydesk_core::relay_proto::{read_ctrl, tune_tcp_socket, write_ctrl, RelayMessage};
 use lydesk_core::{
     client_handshake, normalize_code, parse_target, ClientHello, InputEvent, Message, MonitorInfo,
     ParsedTarget, QualityPreset, DEFAULT_RELAY_PORT,
@@ -588,7 +588,7 @@ impl ViewerRuntime {
                 .await
                 .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
                 .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
-                let _ = stream.set_nodelay(true);
+                tune_tcp_socket(&stream);
                 Ok((stream, auth_code, "Direct IP".into()))
             }
             ParsedTarget::Code(code) => {
@@ -640,7 +640,7 @@ impl ViewerRuntime {
                     )
                     .await
                     {
-                        let _ = stream.set_nodelay(true);
+                        tune_tcp_socket(&stream);
                         return Ok((stream, code.clone(), "LAN Direct".into()));
                     }
                 }
@@ -660,9 +660,23 @@ impl ViewerRuntime {
                     .await
                     .map_err(|_| format!("Relay server {relay_addr} timed out"))?
                     .map_err(|e| format!("Could not reach relay {relay_addr}: {e}"))?;
-                    let _ = ctrl.set_nodelay(true);
+                    tune_tcp_socket(&ctrl);
+                    let access_key = {
+                        let k = cfg.relay_key.trim();
+                        if k.is_empty() {
+                            None
+                        } else {
+                            Some(k.to_string())
+                        }
+                    };
 
-                    write_ctrl(&mut ctrl, &RelayMessage::ViewerLookup { code: code.clone() })
+                    write_ctrl(
+                        &mut ctrl,
+                        &RelayMessage::ViewerLookup {
+                            code: code.clone(),
+                            access_key,
+                        },
+                    )
                         .await
                         .map_err(|e| format!("Relay lookup send failed: {e}"))?;
                     let ack = tokio::time::timeout(Duration::from_secs(6), read_ctrl(&mut ctrl))
@@ -690,7 +704,7 @@ impl ViewerRuntime {
                                 )
                                 .await
                                 {
-                                    let _ = stream.set_nodelay(true);
+                                    tune_tcp_socket(&stream);
                                     return Ok((stream, code.clone(), "Direct P2P".into()));
                                 }
                             }
@@ -705,7 +719,7 @@ impl ViewerRuntime {
                             .await
                             .map_err(|_| "Relay bridge timed out".to_string())?
                             .map_err(|e| format!("Relay bridge connect failed: {e}"))?;
-                            let _ = bridge.set_nodelay(true);
+                            tune_tcp_socket(&bridge);
                             write_ctrl(
                                 &mut bridge,
                                 &RelayMessage::BridgeAttach {
@@ -724,6 +738,9 @@ impl ViewerRuntime {
                             {
                                 Ok(Ok(RelayMessage::BridgeReady { .. })) => {
                                     return Ok((bridge, code.clone(), "Relay E2EE".into()));
+                                }
+                                Ok(Ok(RelayMessage::BridgeError { error, .. })) => {
+                                    return Err(format!("Relay bridge failed: {error}"));
                                 }
                                 _ => {
                                     return Err("Host did not join the relay bridge in time".into());

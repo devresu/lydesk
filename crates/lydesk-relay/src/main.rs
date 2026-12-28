@@ -1,20 +1,45 @@
-use lydesk_core::code::normalize_code;
-use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
+use lydesk_core::code::{is_valid_code, normalize_code};
+use lydesk_core::relay_proto::{
+    read_ctrl, tune_tcp_socket, write_ctrl, RelayMessage, RelayStats,
+};
 use lydesk_core::DEFAULT_RELAY_PORT;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tracing::{info, warn};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const RELAY_COPY_BUF_BYTES: usize = 64 * 1024;
+const HOST_TTL: Duration = Duration::from_secs(90);
+const BRIDGE_TTL: Duration = Duration::from_secs(30);
+const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_PENDING_BRIDGES_PER_HOST: usize = 4;
+const MAX_LOCAL_ADDRS: usize = 8;
+const MAX_LOOKUPS_PER_MIN: usize = 20;
+const MAX_REGISTERS_PER_MIN: usize = 12;
+
+#[derive(Clone)]
+struct RelayConfig {
+    bind: String,
+    health_bind: Option<String>,
+    auth_key: Option<String>,
+    max_conns: usize,
+    max_hosts: usize,
+    max_hosts_per_ip: usize,
+}
 
 struct HostEntry {
     token: String,
     name: String,
+    owner_ip: IpAddr,
     public_addr: String,
     local_addrs: Vec<String>,
     last_seen: Instant,
@@ -27,15 +52,99 @@ enum PendingSide {
 }
 
 struct PendingBridge {
+    host_code: String,
     host_token: String,
     first_side: Option<PendingSide>,
     created: Instant,
 }
 
 #[derive(Default)]
+struct SlidingWindow {
+    hits: Vec<Instant>,
+}
+
+impl SlidingWindow {
+    fn allow(&mut self, max_per_min: usize) -> bool {
+        let now = Instant::now();
+        self.hits
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if self.hits.len() >= max_per_min {
+            return false;
+        }
+        self.hits.push(now);
+        true
+    }
+}
+
+#[derive(Default)]
 struct State {
     hosts: HashMap<String, HostEntry>,
     bridges: HashMap<String, PendingBridge>,
+    lookup_limits: HashMap<IpAddr, SlidingWindow>,
+    register_limits: HashMap<IpAddr, SlidingWindow>,
+}
+
+struct RelayMetrics {
+    started_at: Instant,
+    active_bridges: AtomicU64,
+    total_sessions: AtomicU64,
+    total_bytes_relayed: AtomicU64,
+    rejected_rate_limited: AtomicU64,
+    rejected_auth: AtomicU64,
+}
+
+impl RelayMetrics {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            active_bridges: AtomicU64::new(0),
+            total_sessions: AtomicU64::new(0),
+            total_bytes_relayed: AtomicU64::new(0),
+            rejected_rate_limited: AtomicU64::new(0),
+            rejected_auth: AtomicU64::new(0),
+        }
+    }
+}
+
+struct RelayApp {
+    cfg: RelayConfig,
+    state: Mutex<State>,
+    metrics: RelayMetrics,
+}
+
+impl RelayApp {
+    fn new(cfg: RelayConfig) -> Arc<Self> {
+        Arc::new(Self {
+            cfg,
+            state: Mutex::new(State::default()),
+            metrics: RelayMetrics::new(),
+        })
+    }
+
+    fn check_auth(&self, provided: Option<&str>) -> bool {
+        let Some(ref expected) = self.cfg.auth_key else {
+            return true;
+        };
+        let Some(given) = provided else {
+            return false;
+        };
+        given.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+    }
+
+    async fn snapshot_stats(&self) -> RelayStats {
+        let st = self.state.lock().await;
+        RelayStats {
+            version: VERSION.to_string(),
+            uptime_secs: self.metrics.started_at.elapsed().as_secs(),
+            online_hosts: st.hosts.len(),
+            pending_bridges: st.bridges.len(),
+            active_bridges: self.metrics.active_bridges.load(Ordering::Relaxed),
+            total_sessions: self.metrics.total_sessions.load(Ordering::Relaxed),
+            total_bytes_relayed: self.metrics.total_bytes_relayed.load(Ordering::Relaxed),
+            rejected_rate_limited: self.metrics.rejected_rate_limited.load(Ordering::Relaxed),
+            rejected_auth: self.metrics.rejected_auth.load(Ordering::Relaxed),
+        }
+    }
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -49,17 +158,96 @@ fn random_hex(bytes: usize) -> String {
     s
 }
 
-fn parse_bind_arg() -> String {
+fn parse_config() -> Result<RelayConfig, String> {
+    let mut bind = std::env::var("LYDESK_RELAY_BIND")
+        .unwrap_or_else(|_| format!("0.0.0.0:{DEFAULT_RELAY_PORT}"));
+    let mut health_bind = std::env::var("LYDESK_RELAY_HEALTH_BIND")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut auth_key = std::env::var("LYDESK_RELAY_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut max_conns = std::env::var("LYDESK_RELAY_MAX_CONNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1024usize);
+    let mut max_hosts = std::env::var("LYDESK_RELAY_MAX_HOSTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_000usize);
+    let mut max_hosts_per_ip = std::env::var("LYDESK_RELAY_MAX_PER_IP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8usize);
+
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--bind" && i + 1 < args.len() {
-            return args[i + 1].clone();
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "lydesk-relay v{VERSION} — LyDesk rendezvous & encrypted byte-relay server\n\n\
+                     OPTIONS:\n\
+                       --bind <addr:port>         Relay TCP bind address (default 0.0.0.0:{DEFAULT_RELAY_PORT})\n\
+                       --health-bind <addr:port>  Optional HTTP /healthz & /stats bind address\n\
+                       --auth-key <secret>        Optional shared access key required for hosts/viewers\n\
+                       --max-conns <n>            Max concurrent connections (default 1024)\n\
+                       --max-hosts <n>            Max registered online hosts (default 10000)\n\
+                       --max-per-ip <n>           Max hosts registered per IP (default 8)\n\
+                       --version, -v              Print version and exit\n\n\
+                     ENV VARS:\n\
+                       LYDESK_RELAY_BIND, LYDESK_RELAY_HEALTH_BIND, LYDESK_RELAY_KEY,\n\
+                       LYDESK_RELAY_MAX_CONNS, LYDESK_RELAY_MAX_HOSTS, LYDESK_RELAY_MAX_PER_IP"
+                );
+                std::process::exit(0);
+            }
+            "--version" | "-v" => {
+                println!("lydesk-relay v{VERSION}");
+                std::process::exit(0);
+            }
+            "--bind" if i + 1 < args.len() => {
+                bind = args[i + 1].clone();
+                i += 1;
+            }
+            "--health-bind" if i + 1 < args.len() => {
+                health_bind = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--auth-key" if i + 1 < args.len() => {
+                auth_key = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--max-conns" if i + 1 < args.len() => {
+                max_conns = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --max-conns value")?;
+                i += 1;
+            }
+            "--max-hosts" if i + 1 < args.len() => {
+                max_hosts = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --max-hosts value")?;
+                i += 1;
+            }
+            "--max-per-ip" if i + 1 < args.len() => {
+                max_hosts_per_ip = args[i + 1]
+                    .parse()
+                    .map_err(|_| "invalid --max-per-ip value")?;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument: {other} (try --help)")),
         }
         i += 1;
     }
-    std::env::var("LYDESK_RELAY_BIND")
-        .unwrap_or_else(|_| format!("0.0.0.0:{DEFAULT_RELAY_PORT}"))
+
+    Ok(RelayConfig {
+        bind,
+        health_bind,
+        auth_key,
+        max_conns: max_conns.max(16),
+        max_hosts: max_hosts.max(16),
+        max_hosts_per_ip: max_hosts_per_ip.max(1),
+    })
 }
 
 #[tokio::main]
@@ -71,35 +259,163 @@ async fn main() -> std::io::Result<()> {
         )
         .init();
 
-    let bind = parse_bind_arg();
-    let listener = TcpListener::bind(&bind).await?;
-    info!("lydesk-relay listening on {bind}");
+    let cfg = parse_config()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let listener = TcpListener::bind(&cfg.bind).await?;
+    let auth_label = if cfg.auth_key.is_some() {
+        "key-protected"
+    } else {
+        "open"
+    };
+    info!(
+        "lydesk-relay v{VERSION} listening on {} (mode={auth_label}, max_conns={}, max_hosts={})",
+        cfg.bind, cfg.max_conns, cfg.max_hosts
+    );
 
-    let state = Arc::new(Mutex::new(State::default()));
+    let app = RelayApp::new(cfg.clone());
+    let conn_limit = Arc::new(Semaphore::new(cfg.max_conns));
 
-    // Background reaper for expired hosts & abandoned bridges
-    let reaper_state = state.clone();
+    // Optional HTTP /healthz + /stats endpoint for Docker/Fly/Railway/Kubernetes
+    if let Some(health_addr) = cfg.health_bind.clone() {
+        let health_app = app.clone();
+        match TcpListener::bind(&health_addr).await {
+            Ok(hl) => {
+                info!("health/stats HTTP endpoint listening on http://{health_addr}");
+                tokio::spawn(async move {
+                    run_health_server(hl, health_app).await;
+                });
+            }
+            Err(e) => {
+                warn!("failed to bind health endpoint {health_addr}: {e}");
+            }
+        }
+    }
+
+    // Background reaper for expired hosts, abandoned bridges, and stale rate-limit windows
+    let reaper_app = app.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
+        let mut log_cycles = 0u32;
         loop {
             tick.tick().await;
             let now = Instant::now();
-            let mut st = reaper_state.lock().await;
-            st.hosts
-                .retain(|_, h| now.duration_since(h.last_seen) < Duration::from_secs(90));
-            st.bridges
-                .retain(|_, b| now.duration_since(b.created) < Duration::from_secs(30));
+            let (hosts_n, bridges_n) = {
+                let mut st = reaper_app.state.lock().await;
+                st.hosts
+                    .retain(|_, h| now.duration_since(h.last_seen) < HOST_TTL);
+                st.bridges
+                    .retain(|_, b| now.duration_since(b.created) < BRIDGE_TTL);
+                st.lookup_limits.retain(|_, w| {
+                    w.hits
+                        .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                    !w.hits.is_empty()
+                });
+                st.register_limits.retain(|_, w| {
+                    w.hits
+                        .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                    !w.hits.is_empty()
+                });
+                (st.hosts.len(), st.bridges.len())
+            };
+
+            log_cycles += 1;
+            if log_cycles >= 20 && (hosts_n > 0 || bridges_n > 0) {
+                log_cycles = 0;
+                let mb = reaper_app
+                    .metrics
+                    .total_bytes_relayed
+                    .load(Ordering::Relaxed) as f64
+                    / (1024.0 * 1024.0);
+                info!(
+                    "relay stats: hosts={hosts_n} pending={bridges_n} active={} sessions={} relayed={mb:.1}MB",
+                    reaper_app.metrics.active_bridges.load(Ordering::Relaxed),
+                    reaper_app.metrics.total_sessions.load(Ordering::Relaxed)
+                );
+            }
         }
     });
 
+    // Main accept loop with graceful Ctrl+C shutdown
     loop {
-        let (stream, peer) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(err) = handle_connection(stream, peer, st).await {
-                warn!("relay conn {peer} ended: {err}");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let s = app.snapshot_stats().await;
+                info!(
+                    "shutting down gracefully: uptime={}s sessions={} relayed={:.2}MB rate_limited={} auth_rejected={}",
+                    s.uptime_secs,
+                    s.total_sessions,
+                    s.total_bytes_relayed as f64 / (1024.0 * 1024.0),
+                    s.rejected_rate_limited,
+                    s.rejected_auth
+                );
+                break;
             }
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    warn!("max_conns reached, dropping {peer}");
+                    drop(stream);
+                    continue;
+                };
+                tune_tcp_socket(&stream);
+                let conn_app = app.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_connection(stream, peer, conn_app).await {
+                        warn!("relay conn {peer} ended: {err}");
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_health_server(listener: TcpListener, app: Arc<RelayApp>) {
+    loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            break;
+        };
+        let a = app.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await
+            else {
+                return;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+            let (status, ctype, body) = match path {
+                "/healthz" | "/health" | "/" => {
+                    ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string())
+                }
+                "/stats" => {
+                    let stats = a.snapshot_stats().await;
+                    let json = serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into());
+                    ("200 OK", "application/json", json)
+                }
+                _ => (
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "not found\n".to_string(),
+                ),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
         });
     }
 }
@@ -107,7 +423,7 @@ async fn main() -> std::io::Result<()> {
 async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
-    state: Arc<Mutex<State>>,
+    app: Arc<RelayApp>,
 ) -> std::io::Result<()> {
     let first = tokio::time::timeout(Duration::from_secs(10), read_ctrl(&mut stream))
         .await
@@ -118,36 +434,102 @@ async fn handle_connection(
             write_ctrl(&mut stream, &RelayMessage::Pong).await?;
             Ok(())
         }
+        RelayMessage::StatsRequest => {
+            let stats = app.snapshot_stats().await;
+            write_ctrl(&mut stream, &RelayMessage::StatsResponse(stats)).await?;
+            Ok(())
+        }
+        RelayMessage::HostUnregister { code, token } => {
+            let norm = normalize_code(&code);
+            let mut st = app.state.lock().await;
+            if st
+                .hosts
+                .get(&norm)
+                .map(|e| e.token.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1)
+                .unwrap_or(false)
+            {
+                st.hosts.remove(&norm);
+                info!("host unregistered explicitly code={norm}");
+            }
+            Ok(())
+        }
         RelayMessage::HostRegister {
             code,
             token,
             name,
             host_port,
             local_addrs,
+            access_key,
         } => {
-            let norm = normalize_code(&code);
-            if norm.len() != 5 || token.len() < 8 {
+            let pub_addr = format!("{}:{}", peer.ip(), host_port);
+            if !app.check_auth(access_key.as_deref()) {
+                app.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
                 write_ctrl(
                     &mut stream,
                     &RelayMessage::HostRegisterAck {
                         ok: false,
-                        public_addr: peer.to_string(),
-                        error: Some("Invalid code or token".into()),
+                        public_addr: pub_addr,
+                        error: Some("Invalid or missing relay access key".into()),
+                        code_collision: false,
                     },
                 )
                 .await?;
                 return Ok(());
             }
 
-            let pub_addr = format!("{}:{}", peer.ip(), host_port);
-            let (tx, mut rx) = mpsc::channel::<RelayMessage>(16);
+            let norm = normalize_code(&code);
+            if !is_valid_code(&norm) || token.len() < 8 || token.len() > 128 {
+                write_ctrl(
+                    &mut stream,
+                    &RelayMessage::HostRegisterAck {
+                        ok: false,
+                        public_addr: pub_addr,
+                        error: Some("Invalid code or token".into()),
+                        code_collision: false,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let safe_name: String = name.trim().chars().take(64).collect();
+            let safe_locals: Vec<String> = local_addrs
+                .into_iter()
+                .filter(|s| s.len() <= 64 && !s.is_empty())
+                .take(MAX_LOCAL_ADDRS)
+                .collect();
+
+            let (tx, mut rx) = mpsc::channel::<RelayMessage>(32);
 
             {
-                let mut st = state.lock().await;
+                let mut st = app.state.lock().await;
+                if !st
+                    .register_limits
+                    .entry(peer.ip())
+                    .or_default()
+                    .allow(MAX_REGISTERS_PER_MIN)
+                {
+                    app.metrics
+                        .rejected_rate_limited
+                        .fetch_add(1, Ordering::Relaxed);
+                    drop(st);
+                    write_ctrl(
+                        &mut stream,
+                        &RelayMessage::HostRegisterAck {
+                            ok: false,
+                            public_addr: pub_addr,
+                            error: Some("Too many registration attempts; slow down".into()),
+                            code_collision: false,
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+
                 if let Some(existing) = st.hosts.get(&norm) {
                     let same_token =
                         existing.token.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1;
-                    let alive = existing.last_seen.elapsed() < Duration::from_secs(45);
+                    let alive = existing.last_seen.elapsed() < Duration::from_secs(60);
                     if alive && !same_token {
                         drop(st);
                         write_ctrl(
@@ -156,19 +538,56 @@ async fn handle_connection(
                                 ok: false,
                                 public_addr: pub_addr,
                                 error: Some("Code already in use; rotate code and retry".into()),
+                                code_collision: true,
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                } else {
+                    if st.hosts.len() >= app.cfg.max_hosts {
+                        drop(st);
+                        write_ctrl(
+                            &mut stream,
+                            &RelayMessage::HostRegisterAck {
+                                ok: false,
+                                public_addr: pub_addr,
+                                error: Some("Relay host capacity reached".into()),
+                                code_collision: false,
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    let ip_count = st
+                        .hosts
+                        .values()
+                        .filter(|h| h.owner_ip == peer.ip())
+                        .count();
+                    if ip_count >= app.cfg.max_hosts_per_ip {
+                        drop(st);
+                        write_ctrl(
+                            &mut stream,
+                            &RelayMessage::HostRegisterAck {
+                                ok: false,
+                                public_addr: pub_addr,
+                                error: Some("Too many active hosts from this IP".into()),
+                                code_collision: false,
                             },
                         )
                         .await?;
                         return Ok(());
                     }
                 }
+
                 st.hosts.insert(
                     norm.clone(),
                     HostEntry {
                         token: token.clone(),
-                        name,
+                        name: safe_name,
+                        owner_ip: peer.ip(),
                         public_addr: pub_addr.clone(),
-                        local_addrs,
+                        local_addrs: safe_locals,
                         last_seen: Instant::now(),
                         bridge_tx: tx,
                     },
@@ -182,6 +601,7 @@ async fn handle_connection(
                     ok: true,
                     public_addr: pub_addr,
                     error: None,
+                    code_collision: false,
                 },
             )
             .await?;
@@ -205,14 +625,22 @@ async fn handle_connection(
                                 if normalize_code(&hc) == norm
                                     && ht.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1
                                 {
-                                    let mut st = state.lock().await;
+                                    let mut st = app.state.lock().await;
                                     if let Some(entry) = st.hosts.get_mut(&norm) {
                                         entry.last_seen = Instant::now();
                                     }
+                                    drop(st);
                                     if write_ctrl(&mut writer, &RelayMessage::HostHeartbeatAck { ok: true }).await.is_err() {
                                         break;
                                     }
                                 } else {
+                                    break;
+                                }
+                            }
+                            Ok(Ok(RelayMessage::HostUnregister { code: uc, token: ut })) => {
+                                if normalize_code(&uc) == norm
+                                    && ut.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1
+                                {
                                     break;
                                 }
                             }
@@ -227,7 +655,7 @@ async fn handle_connection(
                 }
             }
 
-            let mut st = state.lock().await;
+            let mut st = app.state.lock().await;
             if st
                 .hosts
                 .get(&norm)
@@ -239,59 +667,120 @@ async fn handle_connection(
             }
             Ok(())
         }
-        RelayMessage::ViewerLookup { code } => {
+        RelayMessage::ViewerLookup { code, access_key } => {
+            if !app.check_auth(access_key.as_deref()) {
+                app.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                write_ctrl(
+                    &mut stream,
+                    &RelayMessage::ViewerLookupAck {
+                        ok: false,
+                        host_name: None,
+                        host_public_addr: None,
+                        host_local_addrs: Vec::new(),
+                        bridge_id: None,
+                        error: Some("Invalid or missing relay access key".into()),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+
             let norm = normalize_code(&code);
             let bridge_id = random_hex(12);
-            let (name, pub_addr, local_addrs, bridge_tx, host_token) = {
-                let mut st = state.lock().await;
-                let info_opt = match st.hosts.get(&norm) {
-                    Some(h) if h.last_seen.elapsed() < Duration::from_secs(90) => Some((
-                        h.name.clone(),
-                        h.public_addr.clone(),
-                        h.local_addrs.clone(),
-                        h.bridge_tx.clone(),
-                        h.token.clone(),
-                    )),
-                    _ => None,
-                };
-                match info_opt {
-                    Some(v) => {
-                        st.bridges.insert(
-                            bridge_id.clone(),
-                            PendingBridge {
-                                host_token: v.4.clone(),
-                                first_side: None,
-                                created: Instant::now(),
-                            },
-                        );
-                        v
-                    }
-                    None => {
-                        drop(st);
-                        write_ctrl(
-                            &mut stream,
-                            &RelayMessage::ViewerLookupAck {
-                                ok: false,
-                                host_name: None,
-                                host_public_addr: None,
-                                host_local_addrs: Vec::new(),
-                                bridge_id: None,
-                                error: Some("No online host found for this code".into()),
-                            },
-                        )
-                        .await?;
-                        return Ok(());
+            let lookup_result = {
+                let mut st = app.state.lock().await;
+                if !st
+                    .lookup_limits
+                    .entry(peer.ip())
+                    .or_default()
+                    .allow(MAX_LOOKUPS_PER_MIN)
+                {
+                    app.metrics
+                        .rejected_rate_limited
+                        .fetch_add(1, Ordering::Relaxed);
+                    Err("Too many lookup requests; please wait a minute")
+                } else {
+                    let pending_for_host = st
+                        .bridges
+                        .values()
+                        .filter(|b| b.host_code == norm)
+                        .count();
+                    if pending_for_host >= MAX_PENDING_BRIDGES_PER_HOST {
+                        Err("Host has too many pending connections; try again shortly")
+                    } else if let Some(h) = st.hosts.get(&norm) {
+                        if h.last_seen.elapsed() < HOST_TTL {
+                            let info = (
+                                h.name.clone(),
+                                h.public_addr.clone(),
+                                h.local_addrs.clone(),
+                                h.bridge_tx.clone(),
+                                h.token.clone(),
+                            );
+                            st.bridges.insert(
+                                bridge_id.clone(),
+                                PendingBridge {
+                                    host_code: norm.clone(),
+                                    host_token: info.4.clone(),
+                                    first_side: None,
+                                    created: Instant::now(),
+                                },
+                            );
+                            Ok(info)
+                        } else {
+                            st.hosts.remove(&norm);
+                            Err("No online host found for this code")
+                        }
+                    } else {
+                        Err("No online host found for this code")
                     }
                 }
             };
-            let _ = host_token;
 
-            let _ = bridge_tx
-                .send(RelayMessage::HostBridgeRequest {
+            let (name, pub_addr, local_addrs, bridge_tx, _host_token) = match lookup_result {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_ctrl(
+                        &mut stream,
+                        &RelayMessage::ViewerLookupAck {
+                            ok: false,
+                            host_name: None,
+                            host_public_addr: None,
+                            host_local_addrs: Vec::new(),
+                            bridge_id: None,
+                            error: Some(msg.into()),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+            // Verify host control channel is actually alive before returning a bridge_id!
+            if bridge_tx
+                .try_send(RelayMessage::HostBridgeRequest {
                     bridge_id: bridge_id.clone(),
                     viewer_public_addr: peer.to_string(),
                 })
-                .await;
+                .is_err()
+            {
+                let mut st = app.state.lock().await;
+                st.bridges.remove(&bridge_id);
+                st.hosts.remove(&norm);
+                drop(st);
+                write_ctrl(
+                    &mut stream,
+                    &RelayMessage::ViewerLookupAck {
+                        ok: false,
+                        host_name: None,
+                        host_public_addr: None,
+                        host_local_addrs: Vec::new(),
+                        bridge_id: None,
+                        error: Some("Host disconnected just now".into()),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
 
             write_ctrl(
                 &mut stream,
@@ -313,19 +802,30 @@ async fn handle_connection(
             token,
         } => {
             if role != "host" && role != "viewer" {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "invalid bridge role",
-                ));
+                let _ = write_ctrl(
+                    &mut stream,
+                    &RelayMessage::BridgeError {
+                        bridge_id,
+                        error: "Invalid bridge role".into(),
+                    },
+                )
+                .await;
+                return Ok(());
             }
 
             let pair: Option<(TcpStream, TcpStream)> = {
-                let mut st = state.lock().await;
+                let mut st = app.state.lock().await;
                 let Some(slot) = st.bridges.get_mut(&bridge_id) else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "bridge expired or not found",
-                    ));
+                    drop(st);
+                    let _ = write_ctrl(
+                        &mut stream,
+                        &RelayMessage::BridgeError {
+                            bridge_id,
+                            error: "Bridge expired or not found".into(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
                 };
 
                 if role == "host" {
@@ -336,10 +836,17 @@ async fn handle_connection(
                         .unwrap_u8()
                         != 1
                     {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "invalid host bridge token",
-                        ));
+                        app.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        drop(st);
+                        let _ = write_ctrl(
+                            &mut stream,
+                            &RelayMessage::BridgeError {
+                                bridge_id,
+                                error: "Invalid host bridge token".into(),
+                            },
+                        )
+                        .await;
+                        return Ok(());
                     }
                 }
 
@@ -362,10 +869,16 @@ async fn handle_connection(
                         Some((other, stream))
                     }
                     _ => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            "duplicate bridge role",
-                        ));
+                        drop(st);
+                        let _ = write_ctrl(
+                            &mut stream,
+                            &RelayMessage::BridgeError {
+                                bridge_id,
+                                error: "Duplicate bridge role".into(),
+                            },
+                        )
+                        .await;
+                        return Ok(());
                     }
                 }
             };
@@ -374,11 +887,38 @@ async fn handle_connection(
                 let ready = RelayMessage::BridgeReady {
                     bridge_id: bridge_id.clone(),
                 };
-                if let (Ok(()), Ok(())) = (write_ctrl(&mut a, &ready).await, write_ctrl(&mut b, &ready).await) {
+                if let (Ok(()), Ok(())) = (
+                    write_ctrl(&mut a, &ready).await,
+                    write_ctrl(&mut b, &ready).await,
+                ) {
+                    tune_tcp_socket(&a);
+                    tune_tcp_socket(&b);
+                    app.metrics.active_bridges.fetch_add(1, Ordering::Relaxed);
+                    app.metrics.total_sessions.fetch_add(1, Ordering::Relaxed);
                     info!("bridging encrypted session id={bridge_id}");
-                    let _ = a.set_nodelay(true);
-                    let _ = b.set_nodelay(true);
-                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+
+                    let relayed = tokio::time::timeout(
+                        BRIDGE_IDLE_TIMEOUT,
+                        tokio::io::copy_bidirectional_with_sizes(
+                            &mut a,
+                            &mut b,
+                            RELAY_COPY_BUF_BYTES,
+                            RELAY_COPY_BUF_BYTES,
+                        ),
+                    )
+                    .await;
+
+                    app.metrics.active_bridges.fetch_sub(1, Ordering::Relaxed);
+                    if let Ok(Ok((ab, ba))) = relayed {
+                        let total = ab.saturating_add(ba);
+                        app.metrics
+                            .total_bytes_relayed
+                            .fetch_add(total, Ordering::Relaxed);
+                        info!(
+                            "bridge closed id={bridge_id} relayed={:.2}MB",
+                            total as f64 / (1024.0 * 1024.0)
+                        );
+                    }
                 }
             }
             Ok(())
@@ -395,27 +935,63 @@ mod tests {
     use super::*;
     use lydesk_core::{client_handshake, generate_code, host_handshake, ClientHello, Message};
 
-    #[tokio::test]
-    async fn relay_pairs_host_and_viewer_e2ee() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_addr = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(State::default()));
+    fn test_app(auth_key: Option<&str>) -> Arc<RelayApp> {
+        RelayApp::new(RelayConfig {
+            bind: "127.0.0.1:0".into(),
+            health_bind: None,
+            auth_key: auth_key.map(str::to_string),
+            max_conns: 128,
+            max_hosts: 64,
+            max_hosts_per_ip: 8,
+        })
+    }
 
-        let srv_state = state.clone();
-        let srv = tokio::spawn(async move {
+    async fn spawn_relay(app: Arc<RelayApp>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
             loop {
-                let Ok((s, p)) = listener.accept().await else { break };
-                let st = srv_state.clone();
+                let Ok((s, p)) = listener.accept().await else {
+                    break;
+                };
+                let a = app.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(s, p, st).await;
+                    let _ = handle_connection(s, p, a).await;
                 });
             }
         });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn relay_pairs_host_and_viewer_e2ee_and_counts_bytes() {
+        let app = test_app(Some("topsecret"));
+        let (relay_addr, srv) = spawn_relay(app.clone()).await;
 
         let code = generate_code();
         let token = random_hex(16);
 
-        // 1. Register host
+        // Unauthorized register must fail
+        let mut bad = TcpStream::connect(relay_addr).await.unwrap();
+        write_ctrl(
+            &mut bad,
+            &RelayMessage::HostRegister {
+                code: code.clone(),
+                token: token.clone(),
+                name: "BadHost".into(),
+                host_port: 47920,
+                local_addrs: vec![],
+                access_key: Some("wrong".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_ctrl(&mut bad).await.unwrap(),
+            RelayMessage::HostRegisterAck { ok: false, .. }
+        ));
+
+        // Authorized register succeeds
         let mut h_ctrl = TcpStream::connect(relay_addr).await.unwrap();
         write_ctrl(
             &mut h_ctrl,
@@ -425,6 +1001,7 @@ mod tests {
                 name: "RelayHost".into(),
                 host_port: 47920,
                 local_addrs: vec!["127.0.0.1:47920".into()],
+                access_key: Some("topsecret".into()),
             },
         )
         .await
@@ -434,11 +1011,41 @@ mod tests {
             RelayMessage::HostRegisterAck { ok: true, .. }
         ));
 
-        // 2. Viewer lookup
+        // Code collision from different token returns code_collision=true
+        let mut col = TcpStream::connect(relay_addr).await.unwrap();
+        write_ctrl(
+            &mut col,
+            &RelayMessage::HostRegister {
+                code: code.clone(),
+                token: random_hex(16),
+                name: "Other".into(),
+                host_port: 47920,
+                local_addrs: vec![],
+                access_key: Some("topsecret".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_ctrl(&mut col).await.unwrap(),
+            RelayMessage::HostRegisterAck {
+                ok: false,
+                code_collision: true,
+                ..
+            }
+        ));
+
+        // Authorized viewer lookup
         let mut v_ctrl = TcpStream::connect(relay_addr).await.unwrap();
-        write_ctrl(&mut v_ctrl, &RelayMessage::ViewerLookup { code: code.clone() })
-            .await
-            .unwrap();
+        write_ctrl(
+            &mut v_ctrl,
+            &RelayMessage::ViewerLookup {
+                code: code.clone(),
+                access_key: Some("topsecret".into()),
+            },
+        )
+        .await
+        .unwrap();
         let bridge_id = match read_ctrl(&mut v_ctrl).await.unwrap() {
             RelayMessage::ViewerLookupAck {
                 ok: true,
@@ -448,15 +1055,12 @@ mod tests {
             other => panic!("unexpected lookup ack: {:?}", other),
         };
 
-        // Host control receives bridge request
-        match read_ctrl(&mut h_ctrl).await.unwrap() {
-            RelayMessage::HostBridgeRequest { bridge_id: bid, .. } => {
-                assert_eq!(bid, bridge_id);
-            }
-            other => panic!("unexpected host ctrl msg: {:?}", other),
-        }
+        assert!(matches!(
+            read_ctrl(&mut h_ctrl).await.unwrap(),
+            RelayMessage::HostBridgeRequest { .. }
+        ));
 
-        // 3. Attach both sides & run real E2EE handshake + encrypted Ping/Pong across relay!
+        // Pair host-first and viewer-second with full E2EE handshake
         let bid_h = bridge_id.clone();
         let tok_h = token.clone();
         let code_h = code.clone();
@@ -503,8 +1107,89 @@ mod tests {
         let mut cs = client_handshake(vs, &code, None, &hello).await.unwrap();
         cs.writer.send(&Message::Ping { ts_us: 4242 }).await.unwrap();
         assert_eq!(cs.reader.recv().await.unwrap(), Message::Pong { ts_us: 4242 });
-
         host_bridge.await.unwrap();
+        drop(cs);
+
+        // Stats reflect the real relayed session & rejected auth attempt
+        let mut stats = app.snapshot_stats().await;
+        for _ in 0..20 {
+            if stats.total_bytes_relayed > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            stats = app.snapshot_stats().await;
+        }
+        assert_eq!(stats.total_sessions, 1);
+        assert!(stats.total_bytes_relayed > 0, "expected relayed bytes > 0");
+        assert_eq!(stats.rejected_auth, 1);
+
+        // Explicit unregister clears host immediately
+        write_ctrl(
+            &mut h_ctrl,
+            &RelayMessage::HostUnregister { code, token },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(app.snapshot_stats().await.online_hosts, 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_rate_limits_lookup_spam_and_serves_health_http() {
+        let app = test_app(None);
+        let (relay_addr, srv) = spawn_relay(app.clone()).await;
+
+        let hl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = hl.local_addr().unwrap();
+        let h_srv = tokio::spawn(run_health_server(hl, app.clone()));
+
+        // Send 21 lookup requests; the 21st must be rate limited
+        let mut rate_limited = false;
+        for _ in 0..22 {
+            let mut s = TcpStream::connect(relay_addr).await.unwrap();
+            write_ctrl(
+                &mut s,
+                &RelayMessage::ViewerLookup {
+                    code: "ZZZZZ".into(),
+                    access_key: None,
+                },
+            )
+            .await
+            .unwrap();
+            if let RelayMessage::ViewerLookupAck {
+                ok: false,
+                error: Some(err),
+                ..
+            } = read_ctrl(&mut s).await.unwrap()
+            {
+                if err.contains("Too many lookup") {
+                    rate_limited = true;
+                    break;
+                }
+            }
+        }
+        assert!(rate_limited, "expected lookup rate limit to trigger");
+
+        // Verify HTTP /healthz and /stats
+        let mut h = TcpStream::connect(h_addr).await.unwrap();
+        h.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        h.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("200 OK") && resp.trim_end().ends_with("ok"));
+
+        let mut st = TcpStream::connect(h_addr).await.unwrap();
+        st.write_all(b"GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut s_resp = String::new();
+        st.read_to_string(&mut s_resp).await.unwrap();
+        assert!(s_resp.contains("200 OK") && s_resp.contains("rejected_rate_limited"));
+
+        h_srv.abort();
         srv.abort();
     }
 }

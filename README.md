@@ -21,13 +21,21 @@ Ultra-fast, end-to-end encrypted peer-to-peer remote desktop written in **Rust**
 
 1. **Same Network (LAN):** Both users open LyDesk. User A shares their 5-character code (`K7M4X`). User B enters `K7M4X` (or clicks the PC under *Nearby on LAN*) and connects.
 2. **Direct IP / Tailscale / Port-Forward:** User B enters `CODE@HOST_IP:47920` (click **Copy invite** on the host card). Optional UPnP port mapping can be enabled in **Settings**.
-3. **Across the Open Internet with Only a 5-Char Code:** Run the bundled `lydesk-relay` server on any small VPS or container host, then enter `your-relay:47922` in **Settings → Relay / Rendezvous Server** on both PCs:
+3. **Across the Open Internet with Only a 5-Char Code:** Run the bundled `lydesk-relay` server on any small VPS or container host, then enter `your-relay:47922` (and optional access key) in **Settings → Network** on both PCs:
    ```bash
-   cargo run --release -p lydesk-relay -- --bind 0.0.0.0:47922
-   # or with Docker:
+   cargo run --release -p lydesk-relay -- \
+     --bind 0.0.0.0:47922 \
+     --health-bind 127.0.0.1:47923 \
+     --auth-key your-private-secret \
+     --max-conns 1024 \
+     --max-hosts 10000
+   # or with Docker (includes /healthz check on :47923):
    docker build -f Dockerfile.relay -t lydesk-relay .
-   docker run -p 47922:47922 lydesk-relay
+   docker run -p 47922:47922 -p 127.0.0.1:47923:47923 -e LYDESK_RELAY_KEY=your-private-secret lydesk-relay
    ```
+   Endpoints on `--health-bind`: `GET /healthz` (readiness probe) and `GET /stats` (JSON metrics: online hosts, active bridges, total sessions, relayed bytes, rate-limit/auth counters).
+
+   Server hardening included out of the box: 512 KB TCP send/recv tuning + keepalive, 64 KB bidirectional relay copy buffers, constant-time optional shared access key, per-IP sliding-window rate limits, per-host pending bridge cap, automatic code-collision rotation, clean unregister on code rotation, exponential reconnect backoff, graceful `Ctrl+C` shutdown, and instant LAN discovery beacons.
 
 > **Note on Windows UAC:** Run LyDesk as Administrator on the host machine if you need to interact with elevated/admin windows or Task Manager.
 

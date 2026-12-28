@@ -49,6 +49,7 @@ struct SettingsPatch {
     default_allow_clipboard: Option<bool>,
     default_allow_files: Option<bool>,
     relay_server: Option<String>,
+    relay_key: Option<String>,
     enable_upnp: Option<bool>,
     theme: Option<String>,
     reduced_motion: Option<bool>,
@@ -142,8 +143,9 @@ async fn save_settings(
         let mut cfg = state.config.write().await;
         if let Some(name) = patch.device_name {
             let trimmed = name.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && trimmed != cfg.device_name {
                 cfg.device_name = trimmed.chars().take(48).collect();
+                relay_changed = true;
             }
         }
         if let Some(v) = patch.require_approval {
@@ -162,6 +164,13 @@ async fn save_settings(
             let cleaned = v.trim().to_string();
             if cleaned != cfg.relay_server {
                 cfg.relay_server = cleaned;
+                relay_changed = true;
+            }
+        }
+        if let Some(v) = patch.relay_key {
+            let cleaned = v.trim().to_string();
+            if cleaned != cfg.relay_key {
+                cfg.relay_key = cleaned;
                 relay_changed = true;
             }
         }

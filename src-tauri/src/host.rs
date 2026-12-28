@@ -9,7 +9,7 @@ use crate::upnp::{local_ipv4_addrs, map_port};
 use lydesk_core::discovery::{
     bind_discovery_socket, decode_packet, send_beacon, DiscoveryPacket, PeerRegistry,
 };
-use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
+use lydesk_core::relay_proto::{read_ctrl, tune_tcp_socket, write_ctrl, RelayMessage};
 use lydesk_core::{
     generate_code, host_handshake, normalize_code, sanitize_filename, FrameEncoder, Message,
     QualityPreset,
@@ -28,7 +28,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock, Semaphore};
 use tracing::{info, warn};
 
 const MAX_RECEIVED_FILE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB safety cap
@@ -140,6 +140,8 @@ pub struct HostRuntime {
     upnp_status: RwLock<Option<String>>,
     relay_status: RwLock<String>,
     relay_reload: Notify,
+    beacon_notify: Notify,
+    handshake_limit: Arc<Semaphore>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_request_id: Mutex<u64>,
     active_session: Mutex<Option<ActiveSessionControl>>,
@@ -161,6 +163,8 @@ impl HostRuntime {
             upnp_status: RwLock::new(None),
             relay_status: RwLock::new("disabled".into()),
             relay_reload: Notify::new(),
+            beacon_notify: Notify::new(),
+            handshake_limit: Arc::new(Semaphore::new(8)),
             pending_approval: Mutex::new(None),
             next_request_id: Mutex::new(1),
             active_session: Mutex::new(None),
@@ -205,12 +209,14 @@ impl HostRuntime {
         *self.code.write().await = new_code.clone();
         *self.relay_token.write().await = random_token();
         self.relay_reload.notify_one();
+        self.beacon_notify.notify_one();
         self.emit_status().await;
         new_code
     }
 
     pub fn notify_config_changed(&self) {
         self.relay_reload.notify_one();
+        self.beacon_notify.notify_one();
     }
 
     pub async fn respond_approval(&self, request_id: u64, decision: ApprovalDecision) -> Result<(), String> {
@@ -322,7 +328,7 @@ impl HostRuntime {
         loop {
             match listener.accept().await {
                 Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
+                    tune_tcp_socket(&stream);
                     let me = self.clone();
                     tokio::spawn(async move {
                         me.handle_incoming(stream, addr, "Direct".into()).await;
@@ -376,15 +382,18 @@ impl HostRuntime {
         };
         let sock = Arc::new(sock);
 
-        // Periodic beacon sender
+        // Periodic + on-demand beacon sender (fires immediately on launch & code rotation!)
         let tx_sock = sock.clone();
         let tx_self = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             loop {
-                tick.tick().await;
                 let pkt = tx_self.build_beacon().await;
                 send_beacon(&tx_sock, &pkt, None).await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = tx_self.beacon_notify.notified() => {}
+                }
             }
         });
 
@@ -440,10 +449,17 @@ impl HostRuntime {
     }
 
     async fn run_relay_loop(self: Arc<Self>) {
+        let mut backoff_secs = 2u64;
+        let mut collision_retries = 0u8;
         loop {
-            let relay_addr = self.config.read().await.relay_server.trim().to_string();
+            let (relay_addr, relay_key) = {
+                let cfg = self.config.read().await;
+                (cfg.relay_server.trim().to_string(), cfg.relay_key.trim().to_string())
+            };
             if relay_addr.is_empty() {
                 *self.relay_status.write().await = "disabled".into();
+                backoff_secs = 2;
+                collision_retries = 0;
                 self.emit_status().await;
                 self.relay_reload.notified().await;
                 continue;
@@ -466,22 +482,24 @@ impl HostRuntime {
                     *self.relay_status.write().await = format!("error: {e}");
                     self.emit_status().await;
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
-                        _ = self.relay_reload.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = self.relay_reload.notified() => { backoff_secs = 2; }
                     }
+                    backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 }
                 Err(_) => {
                     *self.relay_status.write().await = "error: relay timed out".into();
                     self.emit_status().await;
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
-                        _ = self.relay_reload.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = self.relay_reload.notified() => { backoff_secs = 2; }
                     }
+                    backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 }
             };
-            let _ = stream.set_nodelay(true);
+            tune_tcp_socket(&stream);
 
             let code = self.code.read().await.clone();
             let token = self.relay_token.read().await.clone();
@@ -491,6 +509,11 @@ impl HostRuntime {
                 .into_iter()
                 .map(|ip| format!("{ip}:{port}"))
                 .collect();
+            let access_key = if relay_key.is_empty() {
+                None
+            } else {
+                Some(relay_key.clone())
+            };
 
             if write_ctrl(
                 &mut stream,
@@ -500,35 +523,65 @@ impl HostRuntime {
                     name,
                     host_port: port,
                     local_addrs,
+                    access_key,
                 },
             )
             .await
             .is_err()
             {
-                tokio::time::sleep(Duration::from_secs(4)).await;
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(30);
                 continue;
             }
 
             let ack = tokio::time::timeout(Duration::from_secs(5), read_ctrl(&mut stream)).await;
             match ack {
                 Ok(Ok(RelayMessage::HostRegisterAck { ok: true, .. })) => {
+                    backoff_secs = 2;
+                    collision_retries = 0;
                     *self.relay_status.write().await = "online".into();
                     self.emit_status().await;
+                }
+                Ok(Ok(RelayMessage::HostRegisterAck {
+                    code_collision: true,
+                    error,
+                    ..
+                })) => {
+                    if collision_retries < 3 {
+                        collision_retries += 1;
+                        let new_code = generate_code();
+                        *self.code.write().await = new_code;
+                        *self.relay_token.write().await = random_token();
+                        self.beacon_notify.notify_one();
+                        self.emit_status().await;
+                        continue;
+                    }
+                    *self.relay_status.write().await =
+                        format!("error: {}", error.unwrap_or_else(|| "code collision".into()));
+                    self.emit_status().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = self.relay_reload.notified() => { backoff_secs = 2; collision_retries = 0; }
+                    }
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
                 }
                 Ok(Ok(RelayMessage::HostRegisterAck { error, .. })) => {
                     *self.relay_status.write().await =
                         format!("error: {}", error.unwrap_or_else(|| "rejected".into()));
                     self.emit_status().await;
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
-                        _ = self.relay_reload.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = self.relay_reload.notified() => { backoff_secs = 2; }
                     }
+                    backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 }
                 _ => {
                     *self.relay_status.write().await = "error: relay handshake failed".into();
                     self.emit_status().await;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 }
             }
@@ -540,6 +593,15 @@ impl HostRuntime {
             loop {
                 tokio::select! {
                     _ = self.relay_reload.notified() => {
+                        let _ = write_ctrl(
+                            &mut writer,
+                            &RelayMessage::HostUnregister {
+                                code: code.clone(),
+                                token: token.clone(),
+                            },
+                        )
+                        .await;
+                        backoff_secs = 2;
                         break;
                     }
                     _ = hb.tick() => {
@@ -587,7 +649,7 @@ impl HostRuntime {
         else {
             return;
         };
-        let _ = stream.set_nodelay(true);
+        tune_tcp_socket(&stream);
         if write_ctrl(
             &mut stream,
             &RelayMessage::BridgeAttach {
@@ -601,18 +663,25 @@ impl HostRuntime {
         {
             return;
         }
-        let Ok(Ok(RelayMessage::BridgeReady { .. })) =
-            tokio::time::timeout(Duration::from_secs(20), read_ctrl(&mut stream)).await
-        else {
-            return;
-        };
-        let peer_addr: SocketAddr = viewer_public_addr
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-        self.handle_incoming(stream, peer_addr, "Relay".into()).await;
+        match tokio::time::timeout(Duration::from_secs(20), read_ctrl(&mut stream)).await {
+            Ok(Ok(RelayMessage::BridgeReady { .. })) => {
+                let peer_addr: SocketAddr = viewer_public_addr
+                    .parse()
+                    .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                self.handle_incoming(stream, peer_addr, "Relay".into()).await;
+            }
+            Ok(Ok(RelayMessage::BridgeError { error, .. })) => {
+                warn!("Relay bridge rejected: {error}");
+            }
+            _ => {}
+        }
     }
 
     async fn handle_incoming(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, via: String) {
+        let Ok(_hs_permit) = self.handshake_limit.clone().try_acquire_owned() else {
+            warn!("Dropping excess concurrent handshake from {peer}");
+            return;
+        };
         let ip = peer.ip();
         let blocked = self.rate_limiter.lock().await.is_blocked(ip);
         let busy = self.active_session.lock().await.is_some();

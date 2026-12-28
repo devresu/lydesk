@@ -48,6 +48,8 @@ export function SettingsModal({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [deviceName, setDeviceName] = useState(config.device_name);
   const [relayServer, setRelayServer] = useState(config.relay_server);
+  const [relayKey, setRelayKey] = useState(config.relay_key);
+  const [showRelayKey, setShowRelayKey] = useState(false);
   const [passcode, setPasscode] = useState("");
   const [showPasscode, setShowPasscode] = useState(false);
   const [clearPasscode, setClearPasscode] = useState(false);
@@ -107,6 +109,7 @@ export function SettingsModal({
       const patch: SettingsPatch = {
         device_name: deviceName,
         relay_server: relayServer,
+        relay_key: relayKey,
         enable_upnp: enableUpnp,
         require_approval: requireApproval,
         default_allow_control: allowControl,
@@ -153,7 +156,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v1.1.0</span>
+            <span>v1.2.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -621,6 +624,27 @@ export function SettingsModal({
                         : `Unable to reach relay: ${relayTest.error}`}
                     </div>
                   )}
+                </div>
+
+                <div className="field">
+                  <label className="field-label">Relay Access Key (optional — for private relays)</label>
+                  <div className="input-with-icon">
+                    <input
+                      type={showRelayKey ? "text" : "password"}
+                      className="text-input mono"
+                      placeholder="Matches LYDESK_RELAY_KEY / --auth-key on server"
+                      value={relayKey}
+                      onChange={(e) => setRelayKey(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="input-eye-btn"
+                      onClick={() => setShowRelayKey((v) => !v)}
+                      aria-label="Toggle relay key visibility"
+                    >
+                      {showRelayKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="setting-row">

@@ -18,6 +18,7 @@ export interface PublicConfig {
   default_allow_files: boolean;
   has_passcode: boolean;
   relay_server: string;
+  relay_key: string;
   enable_upnp: boolean;
   theme: "dark" | "light";
   reduced_motion: boolean;
@@ -161,6 +162,7 @@ export interface SettingsPatch {
   default_allow_clipboard?: boolean;
   default_allow_files?: boolean;
   relay_server?: string;
+  relay_key?: string;
   enable_upnp?: boolean;
   theme?: "dark" | "light";
   reduced_motion?: boolean;

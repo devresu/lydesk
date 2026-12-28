@@ -32,6 +32,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   default_allow_files: true,
   has_passcode: false,
   relay_server: "",
+  relay_key: "",
   enable_upnp: false,
   theme: "dark",
   reduced_motion: false,
@@ -338,7 +339,7 @@ export default function App() {
             {memLabel}
           </button>
           <span className="footer-dot">·</span>
-          <span>LYD1 Hybrid · v1.1.0</span>
+          <span>LYD1 Hybrid · v1.2.0</span>
         </div>
       </footer>
 

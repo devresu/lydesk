@@ -3,12 +3,16 @@ WORKDIR /app
 COPY Cargo.toml ./
 COPY crates/lydesk-core ./crates/lydesk-core
 COPY crates/lydesk-relay ./crates/lydesk-relay
-# Build only the relay binary without requiring Tauri desktop deps
 RUN sed -i '/"src-tauri"/d' Cargo.toml \
     && cargo build --release -p lydesk-relay
 
 FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/lydesk-relay /usr/local/bin/lydesk-relay
-EXPOSE 47922
+EXPOSE 47922 47923
 ENV LYDESK_RELAY_BIND=0.0.0.0:47922
+ENV LYDESK_RELAY_HEALTH_BIND=0.0.0.0:47923
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:47923/healthz || exit 1
 CMD ["lydesk-relay"]

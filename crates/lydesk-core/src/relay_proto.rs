@@ -1,7 +1,37 @@
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 pub const MAX_RELAY_CTRL_BYTES: usize = 16 * 1024;
+pub const RELAY_TCP_BUFFER_BYTES: usize = 512 * 1024;
+pub const DEFAULT_RELAY_HEALTH_PORT: u16 = 47923;
+
+/// Tunes a TCP stream for low-latency, high-throughput 60 FPS remote desktop streaming.
+pub fn tune_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let _ = sock.set_send_buffer_size(RELAY_TCP_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(RELAY_TCP_BUFFER_BYTES);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayStats {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub online_hosts: usize,
+    pub pending_bridges: usize,
+    pub active_bridges: u64,
+    pub total_sessions: u64,
+    pub total_bytes_relayed: u64,
+    pub rejected_rate_limited: u64,
+    pub rejected_auth: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -12,11 +42,19 @@ pub enum RelayMessage {
         name: String,
         host_port: u16,
         local_addrs: Vec<String>,
+        #[serde(default)]
+        access_key: Option<String>,
     },
     HostRegisterAck {
         ok: bool,
         public_addr: String,
         error: Option<String>,
+        #[serde(default)]
+        code_collision: bool,
+    },
+    HostUnregister {
+        code: String,
+        token: String,
     },
     HostHeartbeat {
         code: String,
@@ -27,6 +65,8 @@ pub enum RelayMessage {
     },
     ViewerLookup {
         code: String,
+        #[serde(default)]
+        access_key: Option<String>,
     },
     ViewerLookupAck {
         ok: bool,
@@ -48,11 +88,20 @@ pub enum RelayMessage {
     BridgeReady {
         bridge_id: String,
     },
+    BridgeError {
+        bridge_id: String,
+        error: String,
+    },
+    StatsRequest,
+    StatsResponse(RelayStats),
     Ping,
     Pong,
 }
 
-pub async fn write_ctrl<W: AsyncWrite + Unpin>(writer: &mut W, msg: &RelayMessage) -> std::io::Result<()> {
+pub async fn write_ctrl<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &RelayMessage,
+) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     if bytes.len() > MAX_RELAY_CTRL_BYTES {

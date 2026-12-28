@@ -57,9 +57,9 @@ goto menu
 
 :relay
 echo.
-echo   Starting LyDesk Relay Server on 0.0.0.0:47922...
+echo   Starting LyDesk Relay Server on 0.0.0.0:47922 (health http://127.0.0.1:47923)...
 echo   Press Ctrl+C to stop.
-cargo run --release -p lydesk-relay -- --bind 0.0.0.0:47922
+cargo run --release -p lydesk-relay -- --bind 0.0.0.0:47922 --health-bind 127.0.0.1:47923
 pause
 goto menu
 
