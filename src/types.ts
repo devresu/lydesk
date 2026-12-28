@@ -51,6 +51,7 @@ export interface ActiveHostSession {
   allow_files: boolean;
   started_at_ms: number;
   backend: string;
+  privacy_curtain: boolean;
 }
 
 export interface IncomingRequest {
@@ -112,6 +113,8 @@ export interface ViewerSession {
   allow_clipboard: boolean;
   allow_files: boolean;
   elevated_warning: boolean;
+  privacy_curtain: boolean;
+  curtain_error: string | null;
   error: string | null;
   notice: string | null;
 }

@@ -273,6 +273,7 @@ export default function App() {
               allowFiles: activeSession.allow_files,
             })
           }
+          onShowScreen={() => void invoke("host_set_curtain", { enabled: false })}
           onDisconnect={() => void invoke("host_disconnect")}
         />
       )}
@@ -339,7 +340,7 @@ export default function App() {
             {memLabel}
           </button>
           <span className="footer-dot">·</span>
-          <span>LYD1 Hybrid · v1.2.0</span>
+          <span>LYD1 Hybrid · v1.3.0</span>
         </div>
       </footer>
 

@@ -156,7 +156,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v1.2.0</span>
+            <span>v1.3.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {

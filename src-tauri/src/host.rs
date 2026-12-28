@@ -3,6 +3,7 @@ use crate::capture::{
 };
 use crate::clipboard;
 use crate::config::{received_files_dir, AppConfig};
+use crate::curtain::PrivacyCurtain;
 use crate::input::InputInjector;
 use crate::memory::trim_tree_working_set;
 use crate::upnp::{local_ipv4_addrs, map_port};
@@ -57,6 +58,7 @@ pub struct ActiveHostSessionDto {
     pub allow_files: bool,
     pub started_at_ms: u64,
     pub backend: String,
+    pub privacy_curtain: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +91,7 @@ struct ActiveSessionControl {
     disconnect: Arc<AtomicBool>,
     perms: Arc<RwLock<SessionPermissions>>,
     tx_update_perms: mpsc::Sender<Message>,
+    curtain: Arc<Mutex<Option<PrivacyCurtain>>>,
     dto: ActiveHostSessionDto,
 }
 
@@ -239,11 +242,45 @@ impl HostRuntime {
         let guard = self.active_session.lock().await;
         if let Some(s) = guard.as_ref() {
             s.disconnect.store(true, Ordering::SeqCst);
+            *s.curtain.lock().await = None;
             let _ = s
                 .tx_update_perms
                 .try_send(Message::Disconnect {
                     reason: "Host ended the session".into(),
                 });
+        }
+    }
+
+    pub async fn set_host_curtain(&self, enabled: bool) {
+        let guard = self.active_session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            let mut c = s.curtain.lock().await;
+            let (active, err) = if enabled {
+                if c.is_some() {
+                    (true, None)
+                } else {
+                    match PrivacyCurtain::activate() {
+                        Ok(cur) => {
+                            *c = Some(cur);
+                            (true, None)
+                        }
+                        Err(e) => (false, Some(e)),
+                    }
+                }
+            } else {
+                *c = None;
+                (false, None)
+            };
+            drop(c);
+            let tx = s.tx_update_perms.clone();
+            drop(guard);
+            let mut wg = self.active_session.lock().await;
+            if let Some(s2) = wg.as_mut() {
+                s2.dto.privacy_curtain = active;
+            }
+            drop(wg);
+            let _ = tx.try_send(Message::PrivacyCurtainState { active, error: err });
+            self.emit_status().await;
         }
     }
 
@@ -260,6 +297,15 @@ impl HostRuntime {
                 p.allow_control = allow_control;
                 p.allow_clipboard = allow_clipboard;
                 p.allow_files = allow_files;
+            }
+            // Automatically lift screen curtain if host switches session to View Only
+            if !allow_control && s.dto.privacy_curtain {
+                *s.curtain.lock().await = None;
+                s.dto.privacy_curtain = false;
+                let _ = s.tx_update_perms.try_send(Message::PrivacyCurtainState {
+                    active: false,
+                    error: None,
+                });
             }
             s.dto.allow_control = allow_control;
             s.dto.allow_clipboard = allow_clipboard;
@@ -837,6 +883,7 @@ impl HostRuntime {
         let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
         let latest_frame: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
         let frame_notify = Arc::new(Notify::new());
+        let curtain_slot: Arc<Mutex<Option<PrivacyCurtain>>> = Arc::new(Mutex::new(None));
 
         {
             let mut active = self.active_session.lock().await;
@@ -844,6 +891,7 @@ impl HostRuntime {
                 disconnect: disconnect.clone(),
                 perms: perms.clone(),
                 tx_update_perms: out_tx.clone(),
+                curtain: curtain_slot.clone(),
                 dto: ActiveHostSessionDto {
                     client_name: client.client_name.clone(),
                     remote_addr: format!("{ip} ({via})"),
@@ -852,6 +900,7 @@ impl HostRuntime {
                     allow_files: cfg_snapshot.default_allow_files,
                     started_at_ms: now_ms(),
                     backend: "DXGI".into(),
+                    privacy_curtain: false,
                 },
             });
         }
@@ -1266,6 +1315,41 @@ impl HostRuntime {
                         }
                     }
                 }
+                Message::SetPrivacyCurtain { enabled } => {
+                    if !perms.read().await.allow_control {
+                        let _ = out_tx.try_send(Message::PrivacyCurtainState {
+                            active: false,
+                            error: Some("Host screen hiding requires full control permission".into()),
+                        });
+                        continue;
+                    }
+                    let mut c = curtain_slot.lock().await;
+                    let (active, err) = if enabled {
+                        if c.is_some() {
+                            (true, None)
+                        } else {
+                            match PrivacyCurtain::activate() {
+                                Ok(cur) => {
+                                    *c = Some(cur);
+                                    (true, None)
+                                }
+                                Err(e) => (false, Some(e)),
+                            }
+                        }
+                    } else {
+                        *c = None;
+                        (false, None)
+                    };
+                    drop(c);
+                    {
+                        let mut ag = self.active_session.lock().await;
+                        if let Some(s) = ag.as_mut() {
+                            s.dto.privacy_curtain = active;
+                        }
+                    }
+                    let _ = out_tx.try_send(Message::PrivacyCurtainState { active, error: err });
+                    self.emit_status().await;
+                }
                 Message::Ping { ts_us } => {
                     let _ = out_tx.try_send(Message::Pong { ts_us });
                 }
@@ -1276,8 +1360,9 @@ impl HostRuntime {
             }
         }
 
-        // Cleanup: release all held keys/buttons & clear active session!
+        // Cleanup: release all held keys/buttons, lift privacy curtain, & clear active session!
         injector.release_all();
+        *curtain_slot.lock().await = None;
         disconnect.store(true, Ordering::SeqCst);
         clip_task.abort();
         writer_task.abort();

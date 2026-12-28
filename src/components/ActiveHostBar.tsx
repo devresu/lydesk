@@ -1,4 +1,4 @@
-import { Clipboard, MousePointer2, Power, Radio } from "lucide-react";
+import { Clipboard, Eye, MousePointer2, Power, Radio } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ActiveHostSession } from "../types";
 
@@ -6,6 +6,7 @@ interface Props {
   session: ActiveHostSession;
   onToggleControl: () => void;
   onToggleClipboard: () => void;
+  onShowScreen: () => void;
   onDisconnect: () => void;
 }
 
@@ -13,6 +14,7 @@ export function ActiveHostBar({
   session,
   onToggleControl,
   onToggleClipboard,
+  onShowScreen,
   onDisconnect,
 }: Props) {
   const [elapsed, setElapsed] = useState(0);
@@ -41,6 +43,12 @@ export function ActiveHostBar({
         </span>
       </div>
       <div className="host-bar-actions">
+        {session.privacy_curtain && (
+          <button type="button" className="host-bar-btn solid" onClick={onShowScreen}>
+            <Eye size={12.5} />
+            Show Screen
+          </button>
+        )}
         <button type="button" className="host-bar-btn" onClick={onToggleControl}>
           <MousePointer2 size={12.5} />
           {session.allow_control ? "Control ON" : "View Only"}

@@ -1,6 +1,7 @@
 mod capture;
 mod clipboard;
 mod config;
+mod curtain;
 mod host;
 mod input;
 #[cfg(test)]
@@ -10,7 +11,7 @@ mod memory;
 mod upnp;
 mod viewer;
 
-use config::{received_files_dir, AppConfig, PublicConfig};
+use config::{received_files_dir, screenshots_dir, AppConfig, PublicConfig};
 use host::{ApprovalDecision, HostRuntime, HostStatusDto};
 use local_stream::LocalStreamServer;
 use memory::{query_memory_stats, trim_tree_working_set, MemoryStatsDto};
@@ -115,6 +116,12 @@ async fn respond_approval(
 #[tauri::command]
 async fn host_disconnect(state: State<'_, AppState>) -> Result<(), String> {
     state.host.disconnect_active().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn host_set_curtain(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.host.set_host_curtain(enabled).await;
     Ok(())
 }
 
@@ -357,6 +364,28 @@ async fn request_keyframe(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn set_privacy_curtain(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.viewer.set_privacy_curtain(enabled).await
+}
+
+#[tauri::command]
+async fn save_screenshot(png_bytes: Vec<u8>) -> Result<String, String> {
+    if png_bytes.is_empty() || png_bytes.len() > 25 * 1024 * 1024 {
+        return Err("Invalid screenshot payload".into());
+    }
+    let dir = screenshots_dir();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("lydesk-{ts}.png"));
+    tokio::fs::write(&path, png_bytes)
+        .await
+        .map_err(|e| format!("Failed to save screenshot: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 async fn send_shortcut(state: State<'_, AppState>, shortcut: String) -> Result<(), String> {
     state.viewer.send_shortcut(shortcut).await
 }
@@ -454,6 +483,7 @@ pub fn run() {
             rotate_code,
             respond_approval,
             host_disconnect,
+            host_set_curtain,
             host_update_permissions,
             save_settings,
             test_relay,
@@ -463,6 +493,8 @@ pub fn run() {
             select_monitor,
             set_quality,
             request_keyframe,
+            set_privacy_curtain,
+            save_screenshot,
             send_shortcut,
             send_file,
             get_memory_stats,

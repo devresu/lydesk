@@ -126,6 +126,15 @@ pub fn received_files_dir() -> PathBuf {
     dir
 }
 
+pub fn screenshots_dir() -> PathBuf {
+    let base = dirs::picture_dir()
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(data_dir);
+    let dir = base.join("LyDesk Screenshots");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();

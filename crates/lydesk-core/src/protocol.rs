@@ -257,6 +257,13 @@ pub enum Message {
     Disconnect {
         reason: String,
     },
+    SetPrivacyCurtain {
+        enabled: bool,
+    },
+    PrivacyCurtainState {
+        active: bool,
+        error: Option<String>,
+    },
 }
 
 struct Reader<'a> {
@@ -582,6 +589,15 @@ impl Message {
                 out.push(19);
                 push_string(&mut out, reason);
             }
+            Message::SetPrivacyCurtain { enabled } => {
+                out.push(20);
+                out.push(u8::from(*enabled));
+            }
+            Message::PrivacyCurtainState { active, error } => {
+                out.push(21);
+                out.push(u8::from(*active));
+                push_opt_string(&mut out, error);
+            }
         }
         if out.len() > MAX_PACKET_SIZE {
             return Err(ProtocolError::TooLarge(out.len()));
@@ -787,6 +803,11 @@ impl Message {
             19 => Message::Disconnect {
                 reason: r.string(1024)?,
             },
+            20 => Message::SetPrivacyCurtain { enabled: r.bool()? },
+            21 => Message::PrivacyCurtainState {
+                active: r.bool()?,
+                error: r.opt_string(1024)?,
+            },
             _ => return Err(ProtocolError::UnknownTag(tag)),
         };
         r.finish()?;
@@ -878,6 +899,11 @@ mod tests {
                 sha256: [9u8; 32],
             },
             Message::Ping { ts_us: 999999 },
+            Message::SetPrivacyCurtain { enabled: true },
+            Message::PrivacyCurtainState {
+                active: false,
+                error: Some("unsupported".into()),
+            },
         ];
         for m in msgs {
             let enc = m.encode().unwrap();

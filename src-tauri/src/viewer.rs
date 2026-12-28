@@ -50,6 +50,8 @@ pub struct ViewerSessionDto {
     pub allow_clipboard: bool,
     pub allow_files: bool,
     pub elevated_warning: bool,
+    pub privacy_curtain: bool,
+    pub curtain_error: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
 }
@@ -128,6 +130,8 @@ impl ViewerRuntime {
             allow_clipboard: true,
             allow_files: true,
             elevated_warning: false,
+            privacy_curtain: false,
+            curtain_error: None,
             error: None,
             notice: None,
         };
@@ -482,6 +486,11 @@ impl ViewerRuntime {
                         session_dto.notice = Some(text);
                         me.emit_state(session_dto.clone()).await;
                     }
+                    Message::PrivacyCurtainState { active, error } => {
+                        session_dto.privacy_curtain = active;
+                        session_dto.curtain_error = error;
+                        me.emit_state(session_dto.clone()).await;
+                    }
                     Message::FileAck {
                         id,
                         accepted,
@@ -816,6 +825,15 @@ impl ViewerRuntime {
         let av = guard.as_ref().ok_or("No active session")?;
         av.out_tx
             .send(Message::RequestKeyframe)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn set_privacy_curtain(&self, enabled: bool) -> Result<(), String> {
+        let guard = self.active.lock().await;
+        let av = guard.as_ref().ok_or("No active session")?;
+        av.out_tx
+            .send(Message::SetPrivacyCurtain { enabled })
             .await
             .map_err(|e| e.to_string())
     }

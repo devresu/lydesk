@@ -3,14 +3,23 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
+  Camera,
   Command,
+  Eye,
+  EyeOff,
+  Hand,
   Maximize2,
   Minimize2,
+  Monitor,
+  MoreHorizontal,
+  MousePointer,
+  MousePointer2,
   Paperclip,
   Pin,
   Power,
   RefreshCw,
   Scaling,
+  Shield,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { domKeyToWinVk, RemoteCursorState, StreamClient } from "../lib/streamClient";
@@ -20,6 +29,9 @@ import type {
   ViewerSession,
   ViewerStats,
 } from "../types";
+
+type CursorMode = "both" | "host" | "local";
+type OpenMenu = "none" | "privacy" | "cursors" | "more" | "shortcuts";
 
 interface Props {
   session: ViewerSession;
@@ -45,44 +57,99 @@ export function ViewerSessionView({
   onDisconnect,
 }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<StreamClient | null>(null);
+  const localCursorRef = useRef<HTMLDivElement>(null);
+  const hostCursorRef = useRef<HTMLDivElement>(null);
+  const lastLocalMoveAtRef = useRef<number>(0);
+  const hideTimerRef = useRef<number | null>(null);
 
   const [fitMode, setFitMode] = useState<"fit" | "actual">("fit");
   const [preset, setPreset] = useState<StreamPreset>(defaultPreset);
   const [dockVisible, setDockVisible] = useState(true);
-  const [dockPinned, setDockPinned] = useState(false);
+  const [dockPinned, setDockPinned] = useState(true);
   const [showStats, setShowStats] = useState(true);
-  const [showShortcuts, setShowShortcuts] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [canvasRes, setCanvasRes] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const [cursor, setCursor] = useState<RemoteCursorState | null>(null);
+  const [hostCursor, setHostCursor] = useState<RemoteCursorState | null>(null);
+  const [hostMovingActive, setHostMovingActive] = useState(false);
+  const [localInside, setLocalInside] = useState(false);
+  const [cursorMode, setCursorMode] = useState<CursorMode>("both");
+  const [showCursorLabels, setShowCursorLabels] = useState(true);
+  const [controlPaused, setControlPaused] = useState(false);
+  const [localHidden, setLocalHidden] = useState(false);
+  const [openMenu, setOpenMenu] = useState<OpenMenu>("none");
   const [dropActive, setDropActive] = useState(false);
+  const [viewerToast, setViewerToast] = useState<string | null>(null);
 
-  const hideTimerRef = useRef<number | null>(null);
+  const canSendInput = session.allow_control && !controlPaused && !localHidden;
+
+  function flashToast(msg: string) {
+    setViewerToast(msg);
+    window.setTimeout(() => {
+      setViewerToast((cur) => (cur === msg ? null : cur));
+    }, 2400);
+  }
+
+  // Update host cursor DOM transform directly (zero layout thrash, silky 60 FPS)
+  function positionHostCursor(cur: RemoteCursorState | null) {
+    const el = hostCursorRef.current;
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    if (!el || !canvas || !wrap || !cur || !cur.visible) {
+      if (el) el.style.opacity = "0";
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const wRect = wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const hx = cur.dataUrl ? cur.hotspotX : 2;
+    const hy = cur.dataUrl ? cur.hotspotY : 2;
+    const x = rect.left - wRect.left + (cur.xNorm / 65535) * rect.width - hx;
+    const y = rect.top - wRect.top + (cur.yNorm / 65535) * rect.height - hy;
+    el.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
+    el.style.opacity = "1";
+  }
+
+  useEffect(() => {
+    positionHostCursor(hostCursor);
+  }, [hostCursor, canvasRes, fitMode, isFullscreen, cursorMode]);
+
+  useEffect(() => {
+    if (session.curtain_error) {
+      flashToast(session.curtain_error);
+    }
+  }, [session.curtain_error]);
 
   // Connect zero-JSON binary WebSocket bridge
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    let hostPulseTimer: number | null = null;
+
     const client = new StreamClient(
       canvas,
       (w, h) => setCanvasRes({ w, h }),
-      (c) => setCursor(c)
+      (c) => {
+        setHostCursor(c);
+        positionHostCursor(c);
+        // Highlight host cursor when host user moves it independently of our pointer
+        if (performance.now() - lastLocalMoveAtRef.current > 180) {
+          setHostMovingActive(true);
+          if (hostPulseTimer) window.clearTimeout(hostPulseTimer);
+          hostPulseTimer = window.setTimeout(() => setHostMovingActive(false), 700);
+        }
+      }
     );
     client.connect(streamPort, streamToken, () => {
       void invoke("request_keyframe");
     });
     streamRef.current = client;
 
-    // Auto-hide dock after 3s unless pinned
-    hideTimerRef.current = window.setTimeout(() => {
-      setDockVisible(false);
-    }, 3200);
-
     rootRef.current?.focus();
 
-    // Listen for OS drag-and-drop file transfer onto viewer window
     let unlistenDrop: (() => void) | null = null;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
@@ -103,6 +170,7 @@ export function ViewerSessionView({
       .catch(() => {});
 
     return () => {
+      if (hostPulseTimer) window.clearTimeout(hostPulseTimer);
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
       if (unlistenDrop) unlistenDrop();
       client.sendReleaseAll();
@@ -111,15 +179,18 @@ export function ViewerSessionView({
     };
   }, [streamPort, streamToken]);
 
-  function revealDockTemporarily() {
-    setDockVisible(true);
+  function scheduleHideDock() {
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-    if (!dockPinned) {
+    if (!dockPinned && openMenu === "none") {
       hideTimerRef.current = window.setTimeout(() => {
-        setShowShortcuts(false);
         setDockVisible(false);
-      }, 2800);
+      }, 2200);
     }
+  }
+
+  function revealDock() {
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    setDockVisible(true);
   }
 
   function normalizedCoords(clientX: number, clientY: number): [number, number] | null {
@@ -134,41 +205,51 @@ export function ViewerSessionView({
 
   function mapDomButton(btn: number): number {
     switch (btn) {
-      case 0: return 0; // Left
-      case 2: return 1; // Right
-      case 1: return 2; // Middle
-      case 3: return 3; // X1
-      case 4: return 4; // X2
+      case 0: return 0;
+      case 2: return 1;
+      case 1: return 2;
+      case 3: return 3;
+      case 4: return 4;
       default: return 0;
     }
   }
 
-  function handleMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
-    if (!session.allow_control) return;
+  function handleCanvasMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
+    // Move our zero-latency local cursor directly via GPU transform (0 ms lag!)
+    const wrap = wrapRef.current;
+    const lc = localCursorRef.current;
+    if (wrap && lc) {
+      const wRect = wrap.getBoundingClientRect();
+      const lx = e.clientX - wRect.left;
+      const ly = e.clientY - wRect.top;
+      lc.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0)`;
+    }
+    if (!canSendInput) return;
+    lastLocalMoveAtRef.current = performance.now();
     const c = normalizedCoords(e.clientX, e.clientY);
     if (c) streamRef.current?.sendMouseMove(c[0], c[1]);
   }
 
-  function handleMouseDown(e: React.MouseEvent<HTMLCanvasElement>) {
+  function handleCanvasMouseDown(e: React.MouseEvent<HTMLCanvasElement>) {
     rootRef.current?.focus();
-    setShowShortcuts(false);
-    if (!session.allow_control) return;
+    setOpenMenu("none");
+    if (!canSendInput) return;
     e.preventDefault();
+    lastLocalMoveAtRef.current = performance.now();
     const c = normalizedCoords(e.clientX, e.clientY);
     if (c) streamRef.current?.sendMouseButton(mapDomButton(e.button), true, c[0], c[1]);
   }
 
-  function handleMouseUp(e: React.MouseEvent<HTMLCanvasElement>) {
-    if (!session.allow_control) return;
+  function handleCanvasMouseUp(e: React.MouseEvent<HTMLCanvasElement>) {
+    if (!canSendInput) return;
     e.preventDefault();
     const c = normalizedCoords(e.clientX, e.clientY);
     if (c) streamRef.current?.sendMouseButton(mapDomButton(e.button), false, c[0], c[1]);
   }
 
-  function handleWheel(e: React.WheelEvent<HTMLCanvasElement>) {
-    if (!session.allow_control) return;
+  function handleCanvasWheel(e: React.WheelEvent<HTMLCanvasElement>) {
+    if (!canSendInput) return;
     e.preventDefault();
-    // Standard Windows WHEEL_DELTA is 120 per notch
     const dy = Math.round(-e.deltaY * 1.2);
     const dx = Math.round(e.deltaX * 1.2);
     if (dx !== 0 || dy !== 0) {
@@ -177,8 +258,19 @@ export function ViewerSessionView({
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (!session.allow_control) return;
-    // Allow local Ctrl+Alt+Shift+Q emergency escape
+    // Ctrl+Shift+B toggles local Hide Screen immediately
+    if (e.ctrlKey && e.shiftKey && e.code === "KeyB") {
+      e.preventDefault();
+      setLocalHidden((v) => !v);
+      return;
+    }
+    // F11 toggles fullscreen cleanly
+    if (e.code === "F11") {
+      e.preventDefault();
+      void toggleFullscreen();
+      return;
+    }
+    if (!canSendInput) return;
     if (e.ctrlKey && e.altKey && e.shiftKey && e.code === "KeyQ") {
       return;
     }
@@ -191,7 +283,7 @@ export function ViewerSessionView({
   }
 
   function handleKeyUp(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (!session.allow_control) return;
+    if (!canSendInput) return;
     e.preventDefault();
     e.stopPropagation();
     const mapped = domKeyToWinVk(e.nativeEvent);
@@ -211,6 +303,7 @@ export function ViewerSessionView({
         ? { preset: "bandwidth", targetFps: 30, maxWidth: 1280 }
         : { preset: "balanced", targetFps: defaultFps, maxWidth: defaultCap || 1920 };
     await invoke("set_quality", cfg);
+    flashToast(`Stream profile: ${next === "low_latency" ? "Fast" : next}`);
   }
 
   async function handleMonitorChange(idx: number) {
@@ -218,9 +311,41 @@ export function ViewerSessionView({
   }
 
   async function handleSendFile() {
+    setOpenMenu("none");
     const selected = await openDialog({ multiple: false, directory: false });
     if (typeof selected === "string") {
       await invoke("send_file", { filePath: selected });
+    }
+  }
+
+  async function handleScreenshot() {
+    setOpenMenu("none");
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) {
+      flashToast("No frame available yet");
+      return;
+    }
+    canvas.toBlob(async (blob) => {
+      if (!blob) {
+        flashToast("Screenshot failed");
+        return;
+      }
+      try {
+        const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+        const saved = await invoke<string>("save_screenshot", { pngBytes: bytes });
+        flashToast(`Saved ${saved.split(/[\\/]/).pop()}`);
+      } catch (e) {
+        flashToast(`Screenshot failed: ${String(e)}`);
+      }
+    }, "image/png");
+  }
+
+  async function handleToggleHostCurtain() {
+    const next = !session.privacy_curtain;
+    try {
+      await invoke("set_privacy_curtain", { enabled: next });
+    } catch (e) {
+      flashToast(String(e));
     }
   }
 
@@ -238,23 +363,12 @@ export function ViewerSessionView({
     await onDisconnect();
   }
 
-  // Compute cursor overlay position relative to the actual rendered canvas rect
-  const cursorStyle = (() => {
-    if (!cursor || !cursor.visible || !canvasRef.current || !cursor.dataUrl) return null;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const wrap = canvasRef.current.parentElement?.getBoundingClientRect();
-    if (!wrap || rect.width <= 0 || rect.height <= 0) return null;
-    const x = rect.left - wrap.left + (cursor.xNorm / 65535) * rect.width - cursor.hotspotX;
-    const y = rect.top - wrap.top + (cursor.yNorm / 65535) * rect.height - cursor.hotspotY;
-    return {
-      left: `${x}px`,
-      top: `${y}px`,
-      width: `${cursor.width}px`,
-      height: `${cursor.height}px`,
-    };
-  })();
-
-  const isDockShown = dockPinned || dockVisible;
+  const showHostCursorEl = cursorMode !== "local" && Boolean(hostCursor?.visible) && !localHidden;
+  const showLocalCursorEl =
+    cursorMode !== "host" && localInside && canSendInput && !localHidden;
+  const hideBrowserCursor =
+    !localHidden && canSendInput && (cursorMode === "both" || cursorMode === "local");
+  const isDockShown = dockPinned || dockVisible || openMenu !== "none";
   const mbps = stats ? (stats.bitrate_kbps / 1000).toFixed(2) : "0.00";
 
   return (
@@ -264,218 +378,115 @@ export function ViewerSessionView({
       tabIndex={0}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
-      onBlur={() => streamRef.current?.sendReleaseAll()}
+      onBlur={() => {
+        setLocalInside(false);
+        streamRef.current?.sendReleaseAll();
+      }}
       onContextMenu={(e) => e.preventDefault()}
     >
+      {/* Remote Screen Canvas + Dual Cursor Layer */}
       <div
-        className="viewer-dock-hotspot"
-        onMouseEnter={revealDockTemporarily}
-      />
-
-      <div
-        className={`viewer-dock ${isDockShown ? "visible" : ""}`}
-        onMouseEnter={() => {
-          if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-          setDockVisible(true);
-        }}
-        onMouseLeave={() => {
-          if (!dockPinned && !showShortcuts) {
-            hideTimerRef.current = window.setTimeout(() => setDockVisible(false), 1200);
-          }
-        }}
+        ref={wrapRef}
+        className="viewer-canvas-wrap"
+        onMouseDown={() => setOpenMenu("none")}
       >
-        <span className="dock-label">
-          <span className="status-dot live" />
-          {session.host_name || session.target}
-        </span>
-
-        <div className="dock-sep" />
-
-        {session.monitors.length > 1 && (
-          <select
-            className="dock-select"
-            value={session.active_monitor}
-            onChange={(e) => void handleMonitorChange(Number(e.target.value))}
-            title="Switch display"
-          >
-            {session.monitors.map((m) => (
-              <option key={m.index} value={m.index}>
-                {m.name} ({m.width}×{m.height})
-              </option>
-            ))}
-          </select>
-        )}
-
-        <select
-          className="dock-select"
-          value={preset}
-          onChange={(e) => void handleQualityChange(e.target.value as StreamPreset)}
-          title="Stream quality"
-        >
-          <option value="low_latency">Fast · Low Latency</option>
-          <option value="balanced">Balanced · 60</option>
-          <option value="ultra">Ultra · Native</option>
-          <option value="bandwidth">Saver · 30</option>
-        </select>
-
-        <button
-          type="button"
-          className={`dock-btn ${fitMode === "actual" ? "active" : ""}`}
-          onClick={() => setFitMode((m) => (m === "fit" ? "actual" : "fit"))}
-          title="Toggle Fit / 1:1 scale"
-        >
-          <Scaling size={13} />
-          {fitMode === "fit" ? "Fit" : "1:1"}
-        </button>
-
-        <button
-          type="button"
-          className="dock-btn"
-          onClick={() => setShowShortcuts((v) => !v)}
-          title="Send Windows shortcut"
-        >
-          <Command size={13} />
-          Keys
-        </button>
-
-        {session.allow_files && (
-          <button
-            type="button"
-            className="dock-btn"
-            onClick={() => void handleSendFile()}
-            title="Send file (or drag & drop)"
-          >
-            <Paperclip size={13} />
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="dock-btn"
-          onClick={() => void invoke("request_keyframe")}
-          title="Force full refresh"
-        >
-          <RefreshCw size={13} />
-        </button>
-
-        <button
-          type="button"
-          className={`dock-btn ${showStats ? "active" : ""}`}
-          onClick={() => setShowStats((v) => !v)}
-          title="Toggle performance stats"
-        >
-          <Activity size={13} />
-        </button>
-
-        <button
-          type="button"
-          className={`dock-btn ${dockPinned ? "active" : ""}`}
-          onClick={() => setDockPinned((v) => !v)}
-          title={dockPinned ? "Unpin toolbar" : "Pin toolbar"}
-        >
-          <Pin size={13} />
-        </button>
-
-        <button
-          type="button"
-          className="dock-btn"
-          onClick={() => void toggleFullscreen()}
-          title="Toggle fullscreen"
-        >
-          {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-        </button>
-
-        <div className="dock-sep" />
-
-        <button
-          type="button"
-          className="dock-btn active"
-          onClick={() => void handleDisconnectClick()}
-        >
-          <Power size={13} />
-          Exit
-        </button>
-      </div>
-
-      {showShortcuts && (
-        <div className="dock-menu">
-          {[
-            { id: "win", label: "Start Menu", keys: "Win" },
-            { id: "alt_tab", label: "Switch App", keys: "Alt+Tab" },
-            { id: "task_mgr", label: "Task Manager", keys: "Ctrl+Shift+Esc" },
-            { id: "desktop", label: "Show Desktop", keys: "Win+D" },
-            { id: "run", label: "Run Dialog", keys: "Win+R" },
-            { id: "lock", label: "Lock PC", keys: "Win+L" },
-          ].map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              onClick={() => {
-                void invoke("send_shortcut", { shortcut: s.id });
-                setShowShortcuts(false);
-                rootRef.current?.focus();
-              }}
-            >
-              <span>{s.label}</span>
-              <span className="mono" style={{ color: "#71717a", fontSize: 11 }}>
-                {s.keys}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div className="viewer-canvas-wrap">
         <canvas
           ref={canvasRef}
           className={`viewer-canvas ${fitMode === "fit" ? "fit" : ""} ${
-            cursor?.visible && cursor.dataUrl && session.allow_control
-              ? "hide-local-cursor"
-              : ""
-          }`}
-          onMouseMove={handleMouseMove}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onWheel={handleWheel}
+            hideBrowserCursor ? "hide-local-cursor" : ""
+          } ${localHidden ? "viewer-blurred" : ""}`}
+          onMouseEnter={() => setLocalInside(true)}
+          onMouseLeave={() => setLocalInside(false)}
+          onMouseMove={handleCanvasMouseMove}
+          onMouseDown={handleCanvasMouseDown}
+          onMouseUp={handleCanvasMouseUp}
+          onWheel={handleCanvasWheel}
         />
-        {cursorStyle && cursor?.dataUrl && (
-          <img
-            src={cursor.dataUrl}
-            alt=""
-            style={{
-              position: "absolute",
-              pointerEvents: "none",
-              userSelect: "none",
-              ...cursorStyle,
-            }}
-          />
-        )}
-      </div>
 
-      {dropActive && (
+        {/* Cursor #1: Main user (Host sharing their screen) */}
         <div
+          ref={hostCursorRef}
+          className={`dual-cursor host-cursor ${hostMovingActive ? "active-pulse" : ""}`}
           style={{
-            position: "fixed",
-            inset: 24,
-            zIndex: 55,
-            borderRadius: 18,
-            border: "2px dashed rgba(255,255,255,0.65)",
-            background: "rgba(9,9,11,0.72)",
-            backdropFilter: "blur(6px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            fontSize: 18,
-            fontWeight: 600,
-            color: "#fafafa",
-            pointerEvents: "none",
+            opacity: showHostCursorEl ? 1 : 0,
+            display: cursorMode === "local" || localHidden ? "none" : "block",
           }}
         >
+          {hostCursor?.dataUrl ? (
+            <img
+              src={hostCursor.dataUrl}
+              alt=""
+              width={hostCursor.width}
+              height={hostCursor.height}
+              draggable={false}
+            />
+          ) : (
+            <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
+              <path
+                d="M2.5 2L17 11.2L10.2 12.6L7.4 19.2L2.5 2Z"
+                fill="#18181B"
+                stroke="#E4E4E7"
+                strokeWidth="1.7"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+          {showCursorLabels && (
+            <span className="cursor-tag host-tag">
+              {session.host_name || "Host"}
+            </span>
+          )}
+        </div>
+
+        {/* Cursor #2: Your controller cursor (0 ms instant local tracking) */}
+        <div
+          ref={localCursorRef}
+          className="dual-cursor local-cursor"
+          style={{
+            opacity: showLocalCursorEl ? 1 : 0,
+            display: showLocalCursorEl ? "block" : "none",
+          }}
+        >
+          <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
+            <path
+              d="M2.5 2L17 11.2L10.2 12.6L7.4 19.2L2.5 2Z"
+              fill="#FAFAFA"
+              stroke="#09090B"
+              strokeWidth="1.7"
+              strokeLinejoin="round"
+            />
+          </svg>
+          {showCursorLabels && <span className="cursor-tag local-tag">You</span>}
+        </div>
+      </div>
+
+      {/* Local Hide Screen Privacy Shield */}
+      {localHidden && (
+        <div className="privacy-shield" onClick={() => setLocalHidden(false)}>
+          <div className="privacy-shield-card">
+            <EyeOff size={24} />
+            <h2>Screen hidden</h2>
+            <p>
+              Remote video is hidden locally. Click anywhere or press{" "}
+              <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>B</kbd> to show it again.
+            </p>
+            <button type="button" className="btn-primary sm-btn" onClick={() => setLocalHidden(false)}>
+              <Eye size={14} />
+              Show screen
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Drag & drop overlay */}
+      {dropActive && (
+        <div className="drop-overlay">
           Drop file to send to {session.host_name || "host"}
         </div>
       )}
 
-      {showStats && stats && (
+      {/* Top-left subtle Stats HUD */}
+      {showStats && stats && !localHidden && (
         <div className="stats-hud">
           <div>
             <span>FPS</span>
@@ -501,13 +512,338 @@ export function ViewerSessionView({
             <span>DEC</span>
             {stats.decode_ms.toFixed(1)} ms
           </div>
-          <div style={{ gridColumn: "1 / -1", color: "#a1a1aa", fontSize: 10.5 }}>
-            {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`} · {stats.transport_mode} · {stats.codec_name}
-            {!session.allow_control ? " · View Only" : ""}
-            {session.elevated_warning ? " · Host non-admin" : ""}
+          <div className="stats-foot">
+            {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`} ·{" "}
+            {stats.transport_mode} · Dual cursor ({cursorMode})
+            {session.privacy_curtain ? " · Host blanked" : ""}
+            {!session.allow_control ? " · View Only" : controlPaused ? " · Paused" : ""}
           </div>
         </div>
       )}
+
+      {/* Bottom Dock Reveal Hotspot & Handle */}
+      <div
+        className="viewer-bottom-hotspot"
+        onMouseEnter={revealDock}
+      />
+      {!isDockShown && (
+        <button
+          type="button"
+          className="dock-handle"
+          onClick={revealDock}
+          title="Show toolbar"
+          aria-label="Show toolbar"
+        />
+      )}
+
+      {/* Popovers floating cleanly above the Bottom Command Dock */}
+      {openMenu === "privacy" && (
+        <div className="bottom-popover" onClick={(e) => e.stopPropagation()}>
+          <div className="popover-title">Hide Screen & Privacy</div>
+          <button
+            type="button"
+            className="popover-row"
+            onClick={() => {
+              setLocalHidden((v) => !v);
+              setOpenMenu("none");
+            }}
+          >
+            <div>
+              <strong>Hide on my screen</strong>
+              <small>Blur & cover stream locally (Ctrl+Shift+B)</small>
+            </div>
+            <span className={`switch ${localHidden ? "on" : ""}`} />
+          </button>
+          <button
+            type="button"
+            className="popover-row"
+            onClick={() => void handleToggleHostCurtain()}
+            disabled={!session.allow_control}
+          >
+            <div>
+              <strong>Blank host monitor</strong>
+              <small>
+                {session.allow_control
+                  ? "Black out physical screen while keeping capture live"
+                  : "Requires full control permission"}
+              </small>
+            </div>
+            <span className={`switch ${session.privacy_curtain ? "on" : ""}`} />
+          </button>
+        </div>
+      )}
+
+      {openMenu === "cursors" && (
+        <div className="bottom-popover" onClick={(e) => e.stopPropagation()}>
+          <div className="popover-title">Dual Cursors</div>
+          <div className="popover-seg-wrap">
+            <div className="segmented" style={{ width: "100%" }}>
+              {(
+                [
+                  { id: "both", label: "Both (2)" },
+                  { id: "host", label: "Host only" },
+                  { id: "local", label: "You only" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={cursorMode === opt.id ? "active" : ""}
+                  onClick={() => setCursorMode(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="popover-row"
+            onClick={() => setShowCursorLabels((v) => !v)}
+          >
+            <div>
+              <strong>Cursor name tags</strong>
+              <small>Show “You” and “{session.host_name || "Host"}” labels</small>
+            </div>
+            <span className={`switch ${showCursorLabels ? "on" : ""}`} />
+          </button>
+        </div>
+      )}
+
+      {openMenu === "shortcuts" && (
+        <div className="bottom-popover narrow" onClick={(e) => e.stopPropagation()}>
+          <div className="popover-title">Send Windows Shortcut</div>
+          {[
+            { id: "win", label: "Start Menu", keys: "Win" },
+            { id: "alt_tab", label: "Switch App", keys: "Alt+Tab" },
+            { id: "task_mgr", label: "Task Manager", keys: "Ctrl+Shift+Esc" },
+            { id: "desktop", label: "Show Desktop", keys: "Win+D" },
+            { id: "run", label: "Run Dialog", keys: "Win+R" },
+            { id: "lock", label: "Lock PC", keys: "Win+L" },
+          ].map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className="popover-action"
+              onClick={() => {
+                void invoke("send_shortcut", { shortcut: s.id });
+                setOpenMenu("none");
+                rootRef.current?.focus();
+              }}
+            >
+              <span>{s.label}</span>
+              <kbd>{s.keys}</kbd>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {openMenu === "more" && (
+        <div className="bottom-popover narrow" onClick={(e) => e.stopPropagation()}>
+          <div className="popover-title">Session Tools</div>
+          <button
+            type="button"
+            className="popover-action"
+            onClick={() => setOpenMenu("shortcuts")}
+          >
+            <span className="popover-icon-label">
+              <Command size={13.5} />
+              Shortcuts
+            </span>
+            <kbd>Win…</kbd>
+          </button>
+          {session.allow_files && (
+            <button
+              type="button"
+              className="popover-action"
+              onClick={() => void handleSendFile()}
+            >
+              <span className="popover-icon-label">
+                <Paperclip size={13.5} />
+                Send file
+              </span>
+              <span className="popover-hint">or drop</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="popover-action"
+            onClick={() => void handleScreenshot()}
+          >
+            <span className="popover-icon-label">
+              <Camera size={13.5} />
+              Save screenshot
+            </span>
+            <span className="popover-hint">PNG</span>
+          </button>
+          <button
+            type="button"
+            className="popover-action"
+            onClick={() => {
+              void invoke("request_keyframe");
+              setOpenMenu("none");
+              flashToast("Requested full refresh");
+            }}
+          >
+            <span className="popover-icon-label">
+              <RefreshCw size={13.5} />
+              Force refresh
+            </span>
+          </button>
+          <div className="popover-divider" />
+          <button
+            type="button"
+            className="popover-row compact"
+            onClick={() => setShowStats((v) => !v)}
+          >
+            <span className="popover-icon-label">
+              <Activity size={13.5} />
+              Stats HUD
+            </span>
+            <span className={`switch ${showStats ? "on" : ""}`} />
+          </button>
+          <button
+            type="button"
+            className="popover-row compact"
+            onClick={() => setDockPinned((v) => !v)}
+          >
+            <span className="popover-icon-label">
+              <Pin size={13.5} />
+              Pin bottom bar
+            </span>
+            <span className={`switch ${dockPinned ? "on" : ""}`} />
+          </button>
+        </div>
+      )}
+
+      {/* Redesigned Sleek Bottom Command Dock */}
+      <div
+        className={`viewer-bottom-dock ${isDockShown ? "visible" : ""}`}
+        onMouseEnter={revealDock}
+        onMouseLeave={scheduleHideDock}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="dock-identity">
+          <span className="status-dot live" />
+          <span className="dock-host-name">{session.host_name || session.target}</span>
+          {stats && (
+            <span className="dock-metric">
+              {stats.fps.toFixed(0)} fps · {stats.rtt_ms.toFixed(0)} ms
+            </span>
+          )}
+        </div>
+
+        <div className="dock-sep" />
+
+        <button
+          type="button"
+          className={`dock-btn ${localHidden || session.privacy_curtain ? "active" : ""}`}
+          onClick={() => setOpenMenu((m) => (m === "privacy" ? "none" : "privacy"))}
+          title="Hide screen (local or blank host monitor)"
+        >
+          {localHidden || session.privacy_curtain ? <Shield size={13.5} /> : <EyeOff size={13.5} />}
+          <span>Hide Screen</span>
+        </button>
+
+        <button
+          type="button"
+          className={`dock-btn ${!canSendInput ? "active" : ""}`}
+          onClick={() => {
+            if (session.allow_control) {
+              setControlPaused((v) => !v);
+              streamRef.current?.sendReleaseAll();
+            }
+          }}
+          disabled={!session.allow_control}
+          title={controlPaused ? "Resume mouse & keyboard control" : "Pause input control"}
+        >
+          {canSendInput ? <MousePointer2 size={13.5} /> : <Hand size={13.5} />}
+          <span>{!session.allow_control ? "View Only" : controlPaused ? "Paused" : "Control"}</span>
+        </button>
+
+        <button
+          type="button"
+          className={`dock-btn ${openMenu === "cursors" ? "active" : ""}`}
+          onClick={() => setOpenMenu((m) => (m === "cursors" ? "none" : "cursors"))}
+          title="Dual cursor options"
+        >
+          <MousePointer size={13.5} />
+          <span>{cursorMode === "both" ? "2 Cursors" : cursorMode === "host" ? "Host" : "You"}</span>
+        </button>
+
+        {session.monitors.length > 1 && (
+          <div className="dock-select-wrap" title="Switch host display">
+            <Monitor size={12.5} />
+            <select
+              className="dock-select"
+              value={session.active_monitor}
+              onChange={(e) => void handleMonitorChange(Number(e.target.value))}
+            >
+              {session.monitors.map((m) => (
+                <option key={m.index} value={m.index}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="dock-sep" />
+
+        <select
+          className="dock-select"
+          value={preset}
+          onChange={(e) => void handleQualityChange(e.target.value as StreamPreset)}
+          title="Stream quality preset"
+        >
+          <option value="low_latency">Fast · 60</option>
+          <option value="balanced">Balanced</option>
+          <option value="ultra">Ultra</option>
+          <option value="bandwidth">Saver</option>
+        </select>
+
+        <button
+          type="button"
+          className={`dock-btn icon-sm ${fitMode === "actual" ? "active" : ""}`}
+          onClick={() => setFitMode((m) => (m === "fit" ? "actual" : "fit"))}
+          title={fitMode === "fit" ? "Switch to 1:1 native pixels" : "Fit screen"}
+        >
+          <Scaling size={13.5} />
+        </button>
+
+        <button
+          type="button"
+          className={`dock-btn icon-sm ${openMenu === "more" || openMenu === "shortcuts" ? "active" : ""}`}
+          onClick={() =>
+            setOpenMenu((m) => (m === "more" || m === "shortcuts" ? "none" : "more"))
+          }
+          title="More tools (shortcuts, screenshot, files, stats)"
+        >
+          <MoreHorizontal size={15} />
+        </button>
+
+        <button
+          type="button"
+          className="dock-btn icon-sm"
+          onClick={() => void toggleFullscreen()}
+          title={isFullscreen ? "Exit fullscreen (F11)" : "Fullscreen (F11)"}
+        >
+          {isFullscreen ? <Minimize2 size={13.5} /> : <Maximize2 size={13.5} />}
+        </button>
+
+        <div className="dock-sep" />
+
+        <button
+          type="button"
+          className="dock-btn exit"
+          onClick={() => void handleDisconnectClick()}
+          title="Disconnect"
+        >
+          <Power size={13.5} />
+          <span>End</span>
+        </button>
+      </div>
 
       {fileProgress && (
         <div className="file-pill">
@@ -535,9 +871,9 @@ export function ViewerSessionView({
         </div>
       )}
 
-      {session.notice && (
-        <div className="toast" style={{ bottom: 68 }}>
-          {session.notice}
+      {(viewerToast || session.notice) && (
+        <div className="toast" style={{ bottom: isDockShown ? 84 : 34 }}>
+          {viewerToast ?? session.notice}
         </div>
       )}
     </div>
