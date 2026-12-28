@@ -8,6 +8,7 @@ mod input;
 mod integration_tests;
 mod local_stream;
 mod memory;
+mod updater;
 mod upnp;
 mod viewer;
 
@@ -21,9 +22,10 @@ use lydesk_core::DEFAULT_RELAY_PORT;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
+use updater::UpdateInfoDto;
 use viewer::ViewerRuntime;
 
 struct AppState {
@@ -61,6 +63,7 @@ struct SettingsPatch {
     low_ram_mode: Option<bool>,
     adaptive_quality: Option<bool>,
     show_remote_cursor: Option<bool>,
+    auto_check_updates: Option<bool>,
     /// `Some("")` clears the passcode, `Some("pw")` sets it, `None` leaves unchanged.
     passcode: Option<String>,
 }
@@ -223,6 +226,9 @@ async fn save_settings(
         }
         if let Some(v) = patch.show_remote_cursor {
             cfg.show_remote_cursor = v;
+        }
+        if let Some(v) = patch.auto_check_updates {
+            cfg.auto_check_updates = v;
         }
         if let Some(pw) = patch.passcode {
             if pw.trim().is_empty() {
@@ -419,6 +425,21 @@ async fn trim_memory() -> Result<MemoryStatsDto, String> {
 }
 
 #[tauri::command]
+async fn check_for_updates() -> Result<UpdateInfoDto, String> {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::download_and_install_update(app).await
+}
+
+#[tauri::command]
+async fn open_release_page(url: String) -> Result<(), String> {
+    updater::open_release_page(&url)
+}
+
+#[tauri::command]
 async fn open_received_folder() -> Result<(), String> {
     let dir = received_files_dir();
     #[cfg(windows)]
@@ -443,6 +464,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            updater::cleanup_stale_update_files();
             let handle = app.handle().clone();
             let config = Arc::new(RwLock::new(AppConfig::load()));
             let peers = PeerRegistry::default();
@@ -471,6 +493,26 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     let _ = tokio::task::spawn_blocking(trim_tree_working_set).await;
+                });
+            }
+
+            // Quietly check GitHub latest release on launch (never auto-installs; prompts user!)
+            let check_updates_on_boot = tauri::async_runtime::block_on(async {
+                config.read().await.auto_check_updates
+            });
+            if check_updates_on_boot {
+                let upd_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    match updater::check_for_updates().await {
+                        Ok(info) if info.update_available => {
+                            let _ = upd_handle.emit("update-available", info);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::debug!("Auto-update check skipped: {e}");
+                        }
+                    }
                 });
             }
 
@@ -505,6 +547,9 @@ pub fn run() {
             send_file,
             get_memory_stats,
             trim_memory,
+            check_for_updates,
+            install_update,
+            open_release_page,
             open_received_folder,
         ])
         .run(tauri::generate_context!())

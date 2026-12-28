@@ -9,6 +9,7 @@ import { IncomingModal } from "./components/IncomingModal";
 import { SettingsModal, SettingsTab } from "./components/SettingsModal";
 import { StartupVfx } from "./components/StartupVfx";
 import { TitleBar } from "./components/TitleBar";
+import { UpdateModal } from "./components/UpdateModal";
 import { ViewerSessionView } from "./components/ViewerSession";
 import type {
   BootstrapDto,
@@ -18,6 +19,8 @@ import type {
   MemoryStats,
   PublicConfig,
   SettingsPatch,
+  UpdateInfo,
+  UpdateProgress,
   ViewerSession,
   ViewerStats,
 } from "./types";
@@ -43,6 +46,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   low_ram_mode: false,
   adaptive_quality: true,
   show_remote_cursor: true,
+  auto_check_updates: true,
   recent_connections: [],
 };
 
@@ -59,6 +63,11 @@ export default function App() {
   const [showVfx, setShowVfx] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const pushToast = useCallback((msg: string) => {
     setToast(msg);
@@ -134,7 +143,22 @@ export default function App() {
       const u5 = await listen<string>("file-received", (ev) => {
         if (mounted) pushToast(`File received: ${ev.payload.split(/[\\/]/).pop()}`);
       });
-      unlisteners.push(u1, u2, u3, u4, u5);
+      const u6 = await listen<UpdateInfo>("update-available", (ev) => {
+        if (!mounted) return;
+        setUpdateInfo(ev.payload);
+        setUpdateError(null);
+        setUpdateProgress(null);
+        setUpdateModalOpen(true);
+      });
+      const u7 = await listen<UpdateProgress>("update-progress", (ev) => {
+        if (!mounted) return;
+        setUpdateProgress(ev.payload);
+        if (ev.payload.status === "error" && ev.payload.message) {
+          setUpdateError(ev.payload.message);
+          setUpdateInstalling(false);
+        }
+      });
+      unlisteners.push(u1, u2, u3, u4, u5, u6, u7);
     })();
 
     const pollTimer = window.setInterval(async () => {
@@ -230,6 +254,18 @@ export default function App() {
   const handleRemoveRecent = useCallback(async (target: string) => {
     const updated = await invoke<PublicConfig>("remove_recent", { target });
     setConfig(updated);
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress(null);
+    try {
+      await invoke("install_update");
+    } catch (e) {
+      setUpdateError(String(e));
+      setUpdateInstalling(false);
+    }
   }, []);
 
   const activeSession = hostStatus?.active_session ?? null;
@@ -340,7 +376,19 @@ export default function App() {
             {memLabel}
           </button>
           <span className="footer-dot">·</span>
-          <span>LYD1 Hybrid · v1.5.0</span>
+          {updateInfo?.update_available ? (
+            <button
+              type="button"
+              className="footer-mem-btn"
+              style={{ borderColor: "var(--fg)", color: "var(--fg)" }}
+              onClick={() => setUpdateModalOpen(true)}
+              title="Open update prompt"
+            >
+              Update v{updateInfo.latest_version}
+            </button>
+          ) : (
+            <span>LYD1 Hybrid · v1.6.0</span>
+          )}
         </div>
       </footer>
 
@@ -360,7 +408,25 @@ export default function App() {
           onSave={handleSaveSettings}
           onRefreshMemory={refreshMemory}
           onTrimMemory={trimMemory}
+          onUpdateFound={(info) => {
+            setUpdateInfo(info);
+            setUpdateError(null);
+            setUpdateProgress(null);
+            setSettingsTab(null);
+            setUpdateModalOpen(true);
+          }}
           onClose={() => setSettingsTab(null)}
+        />
+      )}
+
+      {updateModalOpen && updateInfo && (
+        <UpdateModal
+          info={updateInfo}
+          progress={updateProgress}
+          installing={updateInstalling}
+          error={updateError}
+          onInstall={handleInstallUpdate}
+          onClose={() => setUpdateModalOpen(false)}
         />
       )}
 

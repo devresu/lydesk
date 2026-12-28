@@ -21,6 +21,7 @@ import type {
   SettingsPatch,
   StreamPreset,
   TargetFps,
+  UpdateInfo,
 } from "../types";
 
 export type SettingsTab = "general" | "performance" | "security" | "network";
@@ -33,6 +34,7 @@ interface Props {
   onSave: (patch: SettingsPatch) => Promise<void>;
   onRefreshMemory: () => Promise<void>;
   onTrimMemory: () => Promise<void>;
+  onUpdateFound: (info: UpdateInfo) => void;
   onClose: () => void;
 }
 
@@ -44,6 +46,7 @@ export function SettingsModal({
   onSave,
   onRefreshMemory,
   onTrimMemory,
+  onUpdateFound,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -68,6 +71,9 @@ export function SettingsModal({
   const [lowRamMode, setLowRamMode] = useState(config.low_ram_mode);
   const [adaptiveQuality, setAdaptiveQuality] = useState(config.adaptive_quality);
   const [showRemoteCursor, setShowRemoteCursor] = useState(config.show_remote_cursor);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(config.auto_check_updates);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckMsg, setUpdateCheckMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [trimming, setTrimming] = useState(false);
   const [relayTest, setRelayTest] = useState<RelayTestResult | null>(null);
@@ -109,6 +115,24 @@ export function SettingsModal({
     }
   }
 
+  async function handleCheckUpdate() {
+    setCheckingUpdate(true);
+    setUpdateCheckMsg(null);
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      if (info.update_available) {
+        setUpdateCheckMsg(`Update available: v${info.latest_version}`);
+        onUpdateFound(info);
+      } else {
+        setUpdateCheckMsg(`Up to date · v${info.current_version} (latest v${info.latest_version})`);
+      }
+    } catch (e) {
+      setUpdateCheckMsg(`Check failed: ${String(e)}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
   async function handleTrim() {
     setTrimming(true);
     try {
@@ -139,6 +163,7 @@ export function SettingsModal({
         low_ram_mode: lowRamMode,
         adaptive_quality: adaptiveQuality,
         show_remote_cursor: showRemoteCursor,
+        auto_check_updates: autoCheckUpdates,
       };
       if (clearPasscode) {
         patch.passcode = "";
@@ -171,7 +196,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v1.5.0</span>
+            <span>v1.6.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -327,6 +352,33 @@ export function SettingsModal({
                     >
                       Reduced
                     </button>
+                  </div>
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Check for updates on launch</strong>
+                    <small>
+                      {updateCheckMsg ?? "Checks GitHub Releases and asks before updating"}
+                    </small>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-chip"
+                      onClick={() => void handleCheckUpdate()}
+                      disabled={checkingUpdate}
+                    >
+                      <RefreshCw size={11.5} className={checkingUpdate ? "spinning" : ""} />
+                      {checkingUpdate ? "Checking…" : "Check now"}
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCheckUpdates}
+                      className={`switch ${autoCheckUpdates ? "on" : ""}`}
+                      onClick={() => setAutoCheckUpdates((v) => !v)}
+                    />
                   </div>
                 </div>
               </>

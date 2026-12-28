@@ -30,6 +30,7 @@ export interface PublicConfig {
   low_ram_mode: boolean;
   adaptive_quality: boolean;
   show_remote_cursor: boolean;
+  auto_check_updates: boolean;
   recent_connections: RecentConnection[];
 }
 
@@ -160,6 +161,29 @@ export interface RelayTestResult {
   error: string | null;
 }
 
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string | null;
+  asset_name: string | null;
+  asset_size: number;
+  download_url: string | null;
+  expected_sha256: string | null;
+  install_mode: "portable" | "installer" | "manual";
+}
+
+export interface UpdateProgress {
+  status: "downloading" | "verifying" | "installing" | "done" | "error";
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string | null;
+}
+
 export interface SettingsPatch {
   device_name?: string;
   require_approval?: boolean;
@@ -178,5 +202,6 @@ export interface SettingsPatch {
   low_ram_mode?: boolean;
   adaptive_quality?: boolean;
   show_remote_cursor?: boolean;
+  auto_check_updates?: boolean;
   passcode?: string;
 }

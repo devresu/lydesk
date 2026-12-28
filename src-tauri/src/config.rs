@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub adaptive_quality: bool,
     #[serde(default = "default_true")]
     pub show_remote_cursor: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub recent_connections: Vec<RecentConnection>,
 }
 
@@ -89,6 +91,7 @@ impl Default for AppConfig {
             low_ram_mode: false,
             adaptive_quality: true,
             show_remote_cursor: true,
+            auto_check_updates: true,
             recent_connections: Vec::new(),
         }
     }
@@ -230,6 +233,7 @@ pub struct PublicConfig {
     pub low_ram_mode: bool,
     pub adaptive_quality: bool,
     pub show_remote_cursor: bool,
+    pub auto_check_updates: bool,
     pub recent_connections: Vec<RecentConnection>,
 }
 
@@ -256,6 +260,7 @@ impl From<&AppConfig> for PublicConfig {
             low_ram_mode: c.low_ram_mode,
             adaptive_quality: c.adaptive_quality,
             show_remote_cursor: c.show_remote_cursor,
+            auto_check_updates: c.auto_check_updates,
             recent_connections: c.recent_connections.clone(),
         }
     }
