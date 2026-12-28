@@ -1,0 +1,147 @@
+export interface RecentConnection {
+  target: string;
+  label: string;
+  code: string | null;
+  last_connected_ms: number;
+}
+
+export interface PublicConfig {
+  device_name: string;
+  host_port: number;
+  auto_start_host: boolean;
+  require_approval: boolean;
+  default_allow_control: boolean;
+  default_allow_clipboard: boolean;
+  default_allow_files: boolean;
+  has_passcode: boolean;
+  relay_server: string;
+  enable_upnp: boolean;
+  theme: "dark" | "light";
+  reduced_motion: boolean;
+  recent_connections: RecentConnection[];
+}
+
+export interface ActiveHostSession {
+  client_name: string;
+  remote_addr: string;
+  allow_control: boolean;
+  allow_clipboard: boolean;
+  allow_files: boolean;
+  started_at_ms: number;
+  backend: string;
+}
+
+export interface IncomingRequest {
+  request_id: number;
+  client_name: string;
+  remote_addr: string;
+  requested_view_only: boolean;
+  expires_in_secs: number;
+}
+
+export interface HostStatus {
+  running: boolean;
+  code: string;
+  port: number;
+  local_addrs: string[];
+  upnp_external_ip: string | null;
+  upnp_status: string | null;
+  relay_status: string;
+  elevated: boolean;
+  error: string | null;
+  active_session: ActiveHostSession | null;
+  pending_request: IncomingRequest | null;
+}
+
+export interface DiscoveredPeer {
+  code: string;
+  name: string;
+  addr: string;
+  port: number;
+  requires_approval: boolean;
+  requires_passcode: boolean;
+}
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  primary: boolean;
+}
+
+export interface ViewerSession {
+  state:
+    | "idle"
+    | "discovering"
+    | "handshaking"
+    | "awaiting_approval"
+    | "connected"
+    | "error";
+  target: string;
+  host_name: string;
+  transport_mode: string;
+  codec_name: string;
+  monitors: MonitorInfo[];
+  active_monitor: number;
+  allow_control: boolean;
+  allow_clipboard: boolean;
+  allow_files: boolean;
+  elevated_warning: boolean;
+  error: string | null;
+  notice: string | null;
+}
+
+export interface ViewerStats {
+  fps: number;
+  rtt_ms: number;
+  bitrate_kbps: number;
+  capture_ms: number;
+  encode_ms: number;
+  decode_ms: number;
+  width: number;
+  height: number;
+  src_width: number;
+  src_height: number;
+  dropped_frames: number;
+  transport_mode: string;
+  codec_name: string;
+}
+
+export interface FileTransferProgress {
+  id: number;
+  name: string;
+  sent: number;
+  total: number;
+  status: "sending" | "verifying" | "done" | "error";
+  message: string | null;
+}
+
+export interface BootstrapDto {
+  config: PublicConfig;
+  host_status: HostStatus;
+  stream_port: number;
+  stream_token: string;
+  nearby_peers: DiscoveredPeer[];
+}
+
+export interface RelayTestResult {
+  ok: boolean;
+  rtt_ms: number | null;
+  error: string | null;
+}
+
+export interface SettingsPatch {
+  device_name?: string;
+  require_approval?: boolean;
+  default_allow_control?: boolean;
+  default_allow_clipboard?: boolean;
+  default_allow_files?: boolean;
+  relay_server?: string;
+  enable_upnp?: boolean;
+  theme?: "dark" | "light";
+  reduced_motion?: boolean;
+  passcode?: string;
+}

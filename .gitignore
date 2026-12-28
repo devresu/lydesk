@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+dist/
+dist-release/
+
+# Rust / Cargo
+target/
+src-tauri/target/
+crates/*/target/
+Cargo.lock
+
+# Tauri generated
+src-tauri/gen/
+
+# Logs & local state
+*.log
+.env
+.env.*
+!.env.example
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

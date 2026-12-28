@@ -1,0 +1,1241 @@
+use crate::capture::{enumerate_monitors, is_process_elevated, ScreenCapturer};
+use crate::clipboard;
+use crate::config::{received_files_dir, AppConfig};
+use crate::input::InputInjector;
+use crate::upnp::{local_ipv4_addrs, map_port};
+use lydesk_core::discovery::{
+    bind_discovery_socket, decode_packet, send_beacon, DiscoveryPacket, PeerRegistry,
+};
+use lydesk_core::relay_proto::{read_ctrl, write_ctrl, RelayMessage};
+use lydesk_core::{
+    generate_code, host_handshake, normalize_code, sanitize_filename, FrameEncoder, Message,
+    QualityPreset,
+};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
+use tracing::{info, warn};
+
+const MAX_RECEIVED_FILE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB safety cap
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostStatusDto {
+    pub running: bool,
+    pub code: String,
+    pub port: u16,
+    pub local_addrs: Vec<String>,
+    pub upnp_external_ip: Option<String>,
+    pub upnp_status: Option<String>,
+    pub relay_status: String, // "disabled" | "connecting" | "online" | "error: ..."
+    pub elevated: bool,
+    pub error: Option<String>,
+    pub active_session: Option<ActiveHostSessionDto>,
+    pub pending_request: Option<IncomingRequestDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveHostSessionDto {
+    pub client_name: String,
+    pub remote_addr: String,
+    pub allow_control: bool,
+    pub allow_clipboard: bool,
+    pub allow_files: bool,
+    pub started_at_ms: u64,
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IncomingRequestDto {
+    pub request_id: u64,
+    pub client_name: String,
+    pub remote_addr: String,
+    pub requested_view_only: bool,
+    pub expires_in_secs: u64,
+}
+
+pub enum ApprovalDecision {
+    Accept { allow_control: bool },
+    Decline,
+}
+
+struct PendingApproval {
+    request_id: u64,
+    dto: IncomingRequestDto,
+    tx: oneshot::Sender<ApprovalDecision>,
+}
+
+struct SessionPermissions {
+    allow_control: bool,
+    allow_clipboard: bool,
+    allow_files: bool,
+}
+
+struct ActiveSessionControl {
+    disconnect: Arc<AtomicBool>,
+    perms: Arc<RwLock<SessionPermissions>>,
+    tx_update_perms: mpsc::Sender<Message>,
+    dto: ActiveHostSessionDto,
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    attempts: HashMap<IpAddr, Vec<Instant>>,
+}
+
+impl RateLimiter {
+    fn is_blocked(&mut self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let entry = self.attempts.entry(ip).or_default();
+        entry.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        entry.len() >= 5
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) {
+        self.attempts.entry(ip).or_default().push(Instant::now());
+    }
+
+    fn clear(&mut self, ip: IpAddr) {
+        self.attempts.remove(&ip);
+    }
+}
+
+fn random_token() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub struct HostRuntime {
+    app: AppHandle,
+    config: Arc<RwLock<AppConfig>>,
+    peers: PeerRegistry,
+    code: RwLock<String>,
+    relay_token: RwLock<String>,
+    port: RwLock<u16>,
+    running: AtomicBool,
+    error: RwLock<Option<String>>,
+    upnp_external_ip: RwLock<Option<String>>,
+    upnp_status: RwLock<Option<String>>,
+    relay_status: RwLock<String>,
+    relay_reload: Notify,
+    pending_approval: Mutex<Option<PendingApproval>>,
+    next_request_id: Mutex<u64>,
+    active_session: Mutex<Option<ActiveSessionControl>>,
+    rate_limiter: Mutex<RateLimiter>,
+}
+
+impl HostRuntime {
+    pub fn new(app: AppHandle, config: Arc<RwLock<AppConfig>>, peers: PeerRegistry) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            config,
+            peers,
+            code: RwLock::new(generate_code()),
+            relay_token: RwLock::new(random_token()),
+            port: RwLock::new(0),
+            running: AtomicBool::new(false),
+            error: RwLock::new(None),
+            upnp_external_ip: RwLock::new(None),
+            upnp_status: RwLock::new(None),
+            relay_status: RwLock::new("disabled".into()),
+            relay_reload: Notify::new(),
+            pending_approval: Mutex::new(None),
+            next_request_id: Mutex::new(1),
+            active_session: Mutex::new(None),
+            rate_limiter: Mutex::new(RateLimiter::default()),
+        })
+    }
+
+    pub async fn status(&self) -> HostStatusDto {
+        let active_session = self.active_session.lock().await.as_ref().map(|s| s.dto.clone());
+        let pending_request = self
+            .pending_approval
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.dto.clone());
+        HostStatusDto {
+            running: self.running.load(Ordering::SeqCst),
+            code: self.code.read().await.clone(),
+            port: *self.port.read().await,
+            local_addrs: local_ipv4_addrs(),
+            upnp_external_ip: self.upnp_external_ip.read().await.clone(),
+            upnp_status: self.upnp_status.read().await.clone(),
+            relay_status: self.relay_status.read().await.clone(),
+            elevated: is_process_elevated(),
+            error: self.error.read().await.clone(),
+            active_session,
+            pending_request,
+        }
+    }
+
+    pub async fn emit_status(&self) {
+        let dto = self.status().await;
+        let _ = self.app.emit("host-status", dto);
+    }
+
+    pub async fn current_code(&self) -> String {
+        self.code.read().await.clone()
+    }
+
+    pub async fn rotate_code(&self) -> String {
+        let new_code = generate_code();
+        *self.code.write().await = new_code.clone();
+        *self.relay_token.write().await = random_token();
+        self.relay_reload.notify_one();
+        self.emit_status().await;
+        new_code
+    }
+
+    pub fn notify_config_changed(&self) {
+        self.relay_reload.notify_one();
+    }
+
+    pub async fn respond_approval(&self, request_id: u64, decision: ApprovalDecision) -> Result<(), String> {
+        let mut guard = self.pending_approval.lock().await;
+        if let Some(pending) = guard.take() {
+            if pending.request_id == request_id {
+                let _ = pending.tx.send(decision);
+                drop(guard);
+                self.emit_status().await;
+                return Ok(());
+            } else {
+                *guard = Some(pending);
+                return Err("Approval request expired or mismatch".into());
+            }
+        }
+        Err("No pending connection request".into())
+    }
+
+    pub async fn disconnect_active(&self) {
+        let guard = self.active_session.lock().await;
+        if let Some(s) = guard.as_ref() {
+            s.disconnect.store(true, Ordering::SeqCst);
+            let _ = s
+                .tx_update_perms
+                .try_send(Message::Disconnect {
+                    reason: "Host ended the session".into(),
+                });
+        }
+    }
+
+    pub async fn update_active_permissions(
+        &self,
+        allow_control: bool,
+        allow_clipboard: bool,
+        allow_files: bool,
+    ) {
+        let mut guard = self.active_session.lock().await;
+        if let Some(s) = guard.as_mut() {
+            {
+                let mut p = s.perms.write().await;
+                p.allow_control = allow_control;
+                p.allow_clipboard = allow_clipboard;
+                p.allow_files = allow_files;
+            }
+            s.dto.allow_control = allow_control;
+            s.dto.allow_clipboard = allow_clipboard;
+            s.dto.allow_files = allow_files;
+            let _ = s.tx_update_perms.try_send(Message::PermissionsUpdate {
+                allow_control,
+                allow_clipboard,
+                allow_files,
+            });
+            drop(guard);
+            self.emit_status().await;
+        }
+    }
+
+    pub async fn start(self: &Arc<Self>) {
+        let preferred_port = self.config.read().await.host_port;
+        let bind_res = TcpListener::bind(("0.0.0.0", preferred_port)).await;
+        let listener = match bind_res {
+            Ok(l) => l,
+            Err(_) => match TcpListener::bind(("0.0.0.0", 0)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    *self.error.write().await = Some(format!("Failed to start host server: {e}"));
+                    self.emit_status().await;
+                    return;
+                }
+            },
+        };
+
+        let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(preferred_port);
+        *self.port.write().await = bound_port;
+        self.running.store(true, Ordering::SeqCst);
+        *self.error.write().await = None;
+        info!("LyDesk host server listening on 0.0.0.0:{bound_port}");
+        self.emit_status().await;
+
+        // Spawn LAN UDP discovery beacon & query responder
+        let disc_self = self.clone();
+        tokio::spawn(async move {
+            disc_self.run_discovery_loop().await;
+        });
+
+        // Spawn optional relay registration & bridge client
+        let relay_self = self.clone();
+        tokio::spawn(async move {
+            relay_self.run_relay_loop().await;
+        });
+
+        // Optional UPnP port mapping
+        let upnp_self = self.clone();
+        tokio::spawn(async move {
+            upnp_self.try_upnp_map().await;
+        });
+
+        // Global emergency disconnect hotkey (Ctrl+Alt+Shift+Q)
+        #[cfg(windows)]
+        {
+            let hk_self = self.clone();
+            std::thread::Builder::new()
+                .name("lydesk-hotkey".into())
+                .spawn(move || run_emergency_hotkey(hk_self))
+                .ok();
+        }
+
+        // Accept loop
+        loop {
+            match listener.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        me.handle_incoming(stream, addr, "Direct".into()).await;
+                    });
+                }
+                Err(e) => {
+                    warn!("Host accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    pub async fn try_upnp_map(&self) {
+        let enabled = self.config.read().await.enable_upnp;
+        if !enabled {
+            *self.upnp_external_ip.write().await = None;
+            *self.upnp_status.write().await = None;
+            self.emit_status().await;
+            return;
+        }
+        let port = *self.port.read().await;
+        let local_ip = local_ipv4_addrs()
+            .first()
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        if local_ip.is_unspecified() || local_ip.is_loopback() {
+            *self.upnp_status.write().await = Some("No LAN IPv4 interface for UPnP".into());
+            self.emit_status().await;
+            return;
+        }
+        *self.upnp_status.write().await = Some("Mapping router port...".into());
+        self.emit_status().await;
+        match map_port(local_ip, port).await {
+            Ok(ext_ip) => {
+                *self.upnp_external_ip.write().await = Some(ext_ip.clone());
+                *self.upnp_status.write().await = Some(format!("Mapped {ext_ip}:{port}"));
+            }
+            Err(err) => {
+                *self.upnp_external_ip.write().await = None;
+                *self.upnp_status.write().await = Some(err);
+            }
+        }
+        self.emit_status().await;
+    }
+
+    async fn run_discovery_loop(self: Arc<Self>) {
+        let Ok(sock) = bind_discovery_socket(lydesk_core::DEFAULT_DISCOVERY_PORT) else {
+            warn!("Could not bind LAN discovery UDP port (another instance may own it)");
+            return;
+        };
+        let sock = Arc::new(sock);
+
+        // Periodic beacon sender
+        let tx_sock = sock.clone();
+        let tx_self = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tick.tick().await;
+                let pkt = tx_self.build_beacon().await;
+                send_beacon(&tx_sock, &pkt, None).await;
+            }
+        });
+
+        // Receiver for peer beacons & active queries
+        let mut buf = [0u8; 1024];
+        loop {
+            let Ok((n, src)) = sock.recv_from(&mut buf).await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let Some(pkt) = decode_packet(&buf[..n]) else {
+                continue;
+            };
+            match pkt {
+                DiscoveryPacket::Beacon {
+                    code,
+                    name,
+                    port,
+                    requires_approval,
+                    requires_passcode,
+                } => {
+                    self.peers
+                        .upsert(lydesk_core::discovery::DiscoveredPeer {
+                            code,
+                            name,
+                            addr: src.ip().to_string(),
+                            port,
+                            requires_approval,
+                            requires_passcode,
+                            last_seen: None,
+                        });
+                }
+                DiscoveryPacket::Query { code } => {
+                    let my_code = self.code.read().await.clone();
+                    if normalize_code(&code) == my_code {
+                        let reply = self.build_beacon().await;
+                        send_beacon(&sock, &reply, Some(src)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn build_beacon(&self) -> DiscoveryPacket {
+        let cfg = self.config.read().await;
+        DiscoveryPacket::Beacon {
+            code: self.code.read().await.clone(),
+            name: cfg.device_name.clone(),
+            port: *self.port.read().await,
+            requires_approval: cfg.require_approval,
+            requires_passcode: cfg.has_passcode(),
+        }
+    }
+
+    async fn run_relay_loop(self: Arc<Self>) {
+        loop {
+            let relay_addr = self.config.read().await.relay_server.trim().to_string();
+            if relay_addr.is_empty() {
+                *self.relay_status.write().await = "disabled".into();
+                self.emit_status().await;
+                self.relay_reload.notified().await;
+                continue;
+            }
+
+            let target = if relay_addr.contains(':') {
+                relay_addr.clone()
+            } else {
+                format!("{relay_addr}:{}", lydesk_core::DEFAULT_RELAY_PORT)
+            };
+
+            *self.relay_status.write().await = "connecting".into();
+            self.emit_status().await;
+
+            let connect_res =
+                tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&target)).await;
+            let mut stream = match connect_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    *self.relay_status.write().await = format!("error: {e}");
+                    self.emit_status().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+                        _ = self.relay_reload.notified() => {}
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    *self.relay_status.write().await = "error: relay timed out".into();
+                    self.emit_status().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+                        _ = self.relay_reload.notified() => {}
+                    }
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+
+            let code = self.code.read().await.clone();
+            let token = self.relay_token.read().await.clone();
+            let name = self.config.read().await.device_name.clone();
+            let port = *self.port.read().await;
+            let local_addrs: Vec<String> = local_ipv4_addrs()
+                .into_iter()
+                .map(|ip| format!("{ip}:{port}"))
+                .collect();
+
+            if write_ctrl(
+                &mut stream,
+                &RelayMessage::HostRegister {
+                    code: code.clone(),
+                    token: token.clone(),
+                    name,
+                    host_port: port,
+                    local_addrs,
+                },
+            )
+            .await
+            .is_err()
+            {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                continue;
+            }
+
+            let ack = tokio::time::timeout(Duration::from_secs(5), read_ctrl(&mut stream)).await;
+            match ack {
+                Ok(Ok(RelayMessage::HostRegisterAck { ok: true, .. })) => {
+                    *self.relay_status.write().await = "online".into();
+                    self.emit_status().await;
+                }
+                Ok(Ok(RelayMessage::HostRegisterAck { error, .. })) => {
+                    *self.relay_status.write().await =
+                        format!("error: {}", error.unwrap_or_else(|| "rejected".into()));
+                    self.emit_status().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        _ = self.relay_reload.notified() => {}
+                    }
+                    continue;
+                }
+                _ => {
+                    *self.relay_status.write().await = "error: relay handshake failed".into();
+                    self.emit_status().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+
+            let (mut reader, mut writer) = stream.into_split();
+            let mut hb = tokio::time::interval(Duration::from_secs(20));
+            hb.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = self.relay_reload.notified() => {
+                        break;
+                    }
+                    _ = hb.tick() => {
+                        if write_ctrl(
+                            &mut writer,
+                            &RelayMessage::HostHeartbeat {
+                                code: code.clone(),
+                                token: token.clone(),
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    in_msg = read_ctrl(&mut reader) => {
+                        match in_msg {
+                            Ok(RelayMessage::HostBridgeRequest { bridge_id, viewer_public_addr }) => {
+                                let me = self.clone();
+                                let t_addr = target.clone();
+                                let tok = token.clone();
+                                tokio::spawn(async move {
+                                    me.attach_relay_bridge(t_addr, bridge_id, tok, viewer_public_addr).await;
+                                });
+                            }
+                            Ok(RelayMessage::HostHeartbeatAck { ok: true }) | Ok(RelayMessage::Pong) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn attach_relay_bridge(
+        self: Arc<Self>,
+        relay_addr: String,
+        bridge_id: String,
+        token: String,
+        viewer_public_addr: String,
+    ) {
+        let Ok(Ok(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&relay_addr)).await
+        else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        if write_ctrl(
+            &mut stream,
+            &RelayMessage::BridgeAttach {
+                role: "host".into(),
+                bridge_id,
+                token: Some(token),
+            },
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+        let Ok(Ok(RelayMessage::BridgeReady { .. })) =
+            tokio::time::timeout(Duration::from_secs(20), read_ctrl(&mut stream)).await
+        else {
+            return;
+        };
+        let peer_addr: SocketAddr = viewer_public_addr
+            .parse()
+            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        self.handle_incoming(stream, peer_addr, "Relay".into()).await;
+    }
+
+    async fn handle_incoming(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, via: String) {
+        let ip = peer.ip();
+        let blocked = self.rate_limiter.lock().await.is_blocked(ip);
+        let busy = self.active_session.lock().await.is_some();
+
+        let reject_code = if blocked {
+            Some(lydesk_core::crypto::HANDSHAKE_RATE_LIMITED)
+        } else if busy {
+            Some(lydesk_core::crypto::HANDSHAKE_BUSY)
+        } else {
+            None
+        };
+
+        let expected_code = self.code.read().await.clone();
+        let passcode_auth = self.config.read().await.passcode_auth();
+        let pass_ref = passcode_auth.as_ref().map(|(s, h)| (s, h));
+
+        let hs = match tokio::time::timeout(
+            Duration::from_secs(15),
+            host_handshake(stream, &expected_code, pass_ref, reject_code),
+        )
+        .await
+        {
+            Ok(Ok(res)) => {
+                self.rate_limiter.lock().await.clear(ip);
+                res
+            }
+            Ok(Err(lydesk_core::CryptoError::InvalidCredentials)) => {
+                self.rate_limiter.lock().await.record_failure(ip);
+                warn!("Rejected invalid credentials from {peer}");
+                return;
+            }
+            Ok(Err(e)) => {
+                warn!("Host handshake failed from {peer}: {e}");
+                return;
+            }
+            Err(_) => {
+                warn!("Host handshake timeout from {peer}");
+                return;
+            }
+        };
+
+        let mut reader = hs.reader;
+        let mut writer = hs.writer;
+        let client = hs.client;
+
+        let cfg_snapshot = self.config.read().await.clone();
+        let allow_control = if cfg_snapshot.require_approval {
+            let req_id = {
+                let mut n = self.next_request_id.lock().await;
+                let id = *n;
+                *n += 1;
+                id
+            };
+            let (tx, rx) = oneshot::channel();
+            let dto = IncomingRequestDto {
+                request_id: req_id,
+                client_name: client.client_name.clone(),
+                remote_addr: format!("{ip} ({via})"),
+                requested_view_only: client.view_only,
+                expires_in_secs: 30,
+            };
+            {
+                let mut pending = self.pending_approval.lock().await;
+                if pending.is_some() {
+                    let _ = writer
+                        .send(&Message::SessionRejected {
+                            reason: "Host is reviewing another connection request".into(),
+                        })
+                        .await;
+                    return;
+                }
+                *pending = Some(PendingApproval {
+                    request_id: req_id,
+                    dto: dto.clone(),
+                    tx,
+                });
+            }
+            if let Some(win) = self.app.get_webview_window("main") {
+                let _ = win.request_user_attention(Some(tauri::UserAttentionType::Critical));
+            }
+            let _ = self.app.emit("incoming-request", dto);
+            self.emit_status().await;
+
+            let decision = tokio::time::timeout(Duration::from_secs(30), rx).await;
+            {
+                let mut pending = self.pending_approval.lock().await;
+                if pending.as_ref().map(|p| p.request_id) == Some(req_id) {
+                    *pending = None;
+                }
+            }
+            self.emit_status().await;
+
+            match decision {
+                Ok(Ok(ApprovalDecision::Accept { allow_control })) => {
+                    allow_control && !client.view_only
+                }
+                Ok(Ok(ApprovalDecision::Decline)) => {
+                    let _ = writer
+                        .send(&Message::SessionRejected {
+                            reason: "Connection declined by host".into(),
+                        })
+                        .await;
+                    return;
+                }
+                _ => {
+                    let _ = writer
+                        .send(&Message::SessionRejected {
+                            reason: "Connection request timed out".into(),
+                        })
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            cfg_snapshot.default_allow_control && !client.view_only
+        };
+
+        let monitors = enumerate_monitors();
+        if monitors.is_empty() {
+            let _ = writer
+                .send(&Message::SessionRejected {
+                    reason: "No active displays found on host".into(),
+                })
+                .await;
+            return;
+        }
+        let active_mon_idx = 0u16;
+        let elevated_warning = !is_process_elevated();
+
+        if writer
+            .send(&Message::SessionAccepted {
+                monitors: monitors.clone(),
+                active_monitor: active_mon_idx,
+                allow_control,
+                allow_clipboard: cfg_snapshot.default_allow_clipboard,
+                allow_files: cfg_snapshot.default_allow_files,
+                host_name: cfg_snapshot.device_name.clone(),
+                codec_name: "LYD1 Hybrid (LZ4+JPEG)".into(),
+                elevated_warning,
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let disconnect = Arc::new(AtomicBool::new(false));
+        let perms = Arc::new(RwLock::new(SessionPermissions {
+            allow_control,
+            allow_clipboard: cfg_snapshot.default_allow_clipboard,
+            allow_files: cfg_snapshot.default_allow_files,
+        }));
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(24);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(2);
+
+        {
+            let mut active = self.active_session.lock().await;
+            *active = Some(ActiveSessionControl {
+                disconnect: disconnect.clone(),
+                perms: perms.clone(),
+                tx_update_perms: out_tx.clone(),
+                dto: ActiveHostSessionDto {
+                    client_name: client.client_name.clone(),
+                    remote_addr: format!("{ip} ({via})"),
+                    allow_control,
+                    allow_clipboard: cfg_snapshot.default_allow_clipboard,
+                    allow_files: cfg_snapshot.default_allow_files,
+                    started_at_ms: now_ms(),
+                    backend: "DXGI".into(),
+                },
+            });
+        }
+        self.emit_status().await;
+
+        // Shared capture control state
+        let mon_state = Arc::new(RwLock::new((active_mon_idx, monitors.clone())));
+        let quality_state = Arc::new(RwLock::new((
+            QualityPreset::Balanced,
+            60u8,
+            QualityPreset::Balanced.default_max_width(),
+        )));
+        let force_keyframe = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let last_ack_time = Arc::new(Mutex::new(Instant::now()));
+
+        // Spawn dedicated OS capture + encode thread (keeps DXGI COM thread-local & fast!)
+        let cap_stop = disconnect.clone();
+        let cap_mon = mon_state.clone();
+        let cap_q = quality_state.clone();
+        let cap_kf = force_keyframe.clone();
+        let cap_inflight = in_flight.clone();
+        let cap_frame_tx = frame_tx.clone();
+        let cap_out_tx = out_tx.clone();
+        let cap_last_ack = last_ack_time.clone();
+        let cap_self = self.clone();
+
+        std::thread::Builder::new()
+            .name("lydesk-capture".into())
+            .spawn(move || {
+                let initial_mon = monitors[0].clone();
+                let mut capturer = ScreenCapturer::new(initial_mon.clone());
+                let mut active_idx = initial_mon.index;
+                let mut encoder = FrameEncoder::new(QualityPreset::Balanced);
+                let mut last_q = (QualityPreset::Balanced, 60u8, QualityPreset::Balanced.default_max_width());
+                let mut last_backend = "";
+                let mut next_tick = Instant::now();
+
+                while !cap_stop.load(Ordering::Relaxed) {
+                    let backend = capturer.active_backend();
+                    if backend != last_backend {
+                        last_backend = backend;
+                        let st = cap_self.clone();
+                        let b = backend.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            let mut guard = st.active_session.lock().await;
+                            if let Some(s) = guard.as_mut() {
+                                s.dto.backend = b;
+                            }
+                            drop(guard);
+                            st.emit_status().await;
+                        });
+                    }
+
+                    // Apply monitor switch if requested
+                    let (req_idx, req_list) = cap_mon.blocking_read().clone();
+                    if req_idx != active_idx {
+                        if let Some(m) = req_list.iter().find(|m| m.index == req_idx) {
+                            capturer.set_monitor(m.clone());
+                            encoder.force_reset();
+                            active_idx = req_idx;
+                            cap_kf.store(true, Ordering::SeqCst);
+                        }
+                    }
+
+                    // Apply quality/fps updates
+                    let cur_q = *cap_q.blocking_read();
+                    if cur_q != last_q {
+                        encoder.set_quality(cur_q.0, cur_q.2);
+                        last_q = cur_q;
+                        cap_kf.store(true, Ordering::SeqCst);
+                    }
+
+                    let target_fps = cur_q.1.clamp(10, 60) as u64;
+                    let frame_interval = Duration::from_micros(1_000_000 / target_fps);
+
+                    // Credit-based backpressure (max 2 unacked frames prevents bufferbloat!)
+                    let inflight_now = cap_inflight.load(Ordering::Acquire);
+                    if inflight_now >= 2 {
+                        let stalled = cap_last_ack
+                            .blocking_lock()
+                            .elapsed()
+                            > Duration::from_millis(650);
+                        if !stalled {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        // Recover cleanly if an ACK was delayed
+                        cap_inflight.store(0, Ordering::Release);
+                    }
+
+                    // Capture cursor independently at up to frame cadence
+                    if let Some(cursor) = capturer.capture_cursor() {
+                        let _ = cap_out_tx.try_send(Message::CursorUpdate {
+                            x_norm: cursor.x_norm,
+                            y_norm: cursor.y_norm,
+                            visible: cursor.visible,
+                            shape_id: cursor.shape_id,
+                            shape: cursor.shape,
+                        });
+                    }
+
+                    let wait_ms = if capturer.active_backend() == "DXGI" {
+                        (frame_interval.as_millis() as u32).clamp(4, 16)
+                    } else {
+                        0
+                    };
+                    let force = cap_kf.swap(false, Ordering::SeqCst);
+
+                    match capturer.capture_frame(wait_ms) {
+                        Ok(Some(captured)) => {
+                            let enc_res = encoder.encode_bgra(
+                                captured.bgra,
+                                captured.width,
+                                captured.height,
+                                captured.dirty_rects.as_deref(),
+                                force,
+                                captured.capture_us,
+                            );
+                            if let Ok(Some(encoded)) = enc_res {
+                                cap_inflight.fetch_add(1, Ordering::AcqRel);
+                                if cap_frame_tx.blocking_send(Message::VideoFrame(encoded)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            if force {
+                                cap_kf.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Capture error: {e}");
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+
+                    let now = Instant::now();
+                    next_tick += frame_interval;
+                    if next_tick > now {
+                        std::thread::sleep(next_tick - now);
+                    } else {
+                        next_tick = now;
+                    }
+                }
+            })
+            .ok();
+
+        // Spawn writer task (control messages prioritized over video frames!)
+        let wr_stop = disconnect.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                if wr_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    maybe_ctrl = out_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(msg) => {
+                                let is_disc = matches!(msg, Message::Disconnect { .. });
+                                if writer.send(&msg).await.is_err() || is_disc {
+                                    wr_stop.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_frame = frame_rx.recv() => {
+                        match maybe_frame {
+                            Some(msg) => {
+                                if writer.send(&msg).await.is_err() {
+                                    wr_stop.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        // Clipboard watcher (host -> viewer)
+        let clip_stop = disconnect.clone();
+        let clip_perms = perms.clone();
+        let clip_tx = out_tx.clone();
+        let last_clip_hash = Arc::new(Mutex::new(
+            clipboard::read_text().map(|t| clipboard::hash_text(&t)),
+        ));
+        let clip_hash_watcher = last_clip_hash.clone();
+        let clip_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(550));
+            loop {
+                tick.tick().await;
+                if clip_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !clip_perms.read().await.allow_clipboard {
+                    continue;
+                }
+                let txt = tokio::task::spawn_blocking(clipboard::read_text)
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(t) = txt {
+                    if !t.is_empty() && t.len() <= lydesk_core::protocol::MAX_CLIPBOARD_BYTES {
+                        let h = clipboard::hash_text(&t);
+                        let mut guard = clip_hash_watcher.lock().await;
+                        if guard.as_ref() != Some(&h) {
+                            *guard = Some(h);
+                            let _ = clip_tx.try_send(Message::ClipboardText { text: t });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Incoming message loop (input, ACKs, monitor switch, quality, clipboard, file xfer)
+        let mut injector = InputInjector::new();
+        let mut incoming_files: HashMap<u64, (PathBuf, File, u64, u64, [u8; 32], Sha256)> =
+            HashMap::new();
+        let mut elevated_notified = false;
+
+        loop {
+            if disconnect.load(Ordering::Relaxed) {
+                break;
+            }
+            let recv_res = tokio::time::timeout(Duration::from_secs(15), reader.recv()).await;
+            let msg = match recv_res {
+                Ok(Ok(m)) => m,
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            };
+
+            match msg {
+                Message::FrameAck { .. } => {
+                    let prev = in_flight.load(Ordering::Acquire);
+                    if prev > 0 {
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    *last_ack_time.lock().await = Instant::now();
+                }
+                Message::RequestKeyframe => {
+                    force_keyframe.store(true, Ordering::SeqCst);
+                }
+                Message::SelectMonitor { index } => {
+                    let mut guard = mon_state.write().await;
+                    let fresh = enumerate_monitors();
+                    if fresh.iter().any(|m| m.index == index) {
+                        *guard = (index, fresh);
+                        force_keyframe.store(true, Ordering::SeqCst);
+                    }
+                }
+                Message::SetQuality {
+                    preset,
+                    target_fps,
+                    max_width,
+                } => {
+                    *quality_state.write().await = (preset, target_fps.clamp(10, 60), max_width);
+                }
+                Message::Input(ev) => {
+                    if !perms.read().await.allow_control {
+                        continue;
+                    }
+                    let (idx, list) = mon_state.read().await.clone();
+                    if let Some(m) = list.iter().find(|m| m.index == idx) {
+                        if let Err(err) = injector.apply(ev, m) {
+                            if !elevated_notified {
+                                elevated_notified = true;
+                                let _ = out_tx.try_send(Message::Notice { text: err });
+                            }
+                        }
+                    }
+                }
+                Message::ClipboardText { text } => {
+                    if !perms.read().await.allow_clipboard {
+                        continue;
+                    }
+                    let h = clipboard::hash_text(&text);
+                    *last_clip_hash.lock().await = Some(h);
+                    let _ = tokio::task::spawn_blocking(move || clipboard::write_text(&text)).await;
+                }
+                Message::FileOffer {
+                    id,
+                    name,
+                    size,
+                    sha256,
+                } => {
+                    if !perms.read().await.allow_files || size > MAX_RECEIVED_FILE_BYTES {
+                        let _ = out_tx
+                            .send(Message::FileAck {
+                                id,
+                                accepted: false,
+                                saved_path: None,
+                                error: Some(if size > MAX_RECEIVED_FILE_BYTES {
+                                    "File exceeds 500 MB limit".into()
+                                } else {
+                                    "File transfer disabled by host".into()
+                                }),
+                            })
+                            .await;
+                        continue;
+                    }
+                    let safe = sanitize_filename(&name);
+                    let path = unique_path(received_files_dir(), &safe);
+                    match File::create(&path).await {
+                        Ok(f) => {
+                            incoming_files.insert(id, (path, f, size, 0, sha256, Sha256::new()));
+                            let _ = out_tx
+                                .send(Message::FileAck {
+                                    id,
+                                    accepted: true,
+                                    saved_path: None,
+                                    error: None,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = out_tx
+                                .send(Message::FileAck {
+                                    id,
+                                    accepted: false,
+                                    saved_path: None,
+                                    error: Some(format!("Could not create file: {e}")),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Message::FileChunk { id, data, .. } => {
+                    if let Some((path, f, max_size, received, _, hasher)) = incoming_files.get_mut(&id) {
+                        let next_total = received.saturating_add(data.len() as u64);
+                        if next_total > *max_size || next_total > MAX_RECEIVED_FILE_BYTES {
+                            let bad_path = path.clone();
+                            incoming_files.remove(&id);
+                            let _ = tokio::fs::remove_file(&bad_path).await;
+                            let _ = out_tx
+                                .send(Message::FileAck {
+                                    id,
+                                    accepted: false,
+                                    saved_path: None,
+                                    error: Some("Transfer aborted: exceeded declared file size".into()),
+                                })
+                                .await;
+                        } else if f.write_all(&data).await.is_ok() {
+                            *received = next_total;
+                            hasher.update(&data);
+                        }
+                    }
+                }
+                Message::FileComplete { id } => {
+                    if let Some((path, mut f, _, _, expected, hasher)) = incoming_files.remove(&id) {
+                        let _ = f.flush().await;
+                        let actual: [u8; 32] = hasher.finalize().into();
+                        if actual == expected {
+                            let saved = path.to_string_lossy().to_string();
+                            let _ = self.app.emit("file-received", saved.clone());
+                            let _ = out_tx
+                                .send(Message::FileAck {
+                                    id,
+                                    accepted: true,
+                                    saved_path: Some(saved),
+                                    error: None,
+                                })
+                                .await;
+                        } else {
+                            let _ = tokio::fs::remove_file(&path).await;
+                            let _ = out_tx
+                                .send(Message::FileAck {
+                                    id,
+                                    accepted: false,
+                                    saved_path: None,
+                                    error: Some("File integrity check failed (SHA-256 mismatch)".into()),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Message::Ping { ts_us } => {
+                    let _ = out_tx.try_send(Message::Pong { ts_us });
+                }
+                Message::Disconnect { .. } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // Cleanup: release all held keys/buttons & clear active session!
+        injector.release_all();
+        disconnect.store(true, Ordering::SeqCst);
+        clip_task.abort();
+        writer_task.abort();
+        drop(incoming_files);
+        {
+            let mut active = self.active_session.lock().await;
+            *active = None;
+        }
+        self.emit_status().await;
+        info!("Host session with {peer} ended");
+    }
+}
+
+fn unique_path(dir: PathBuf, safe_name: &str) -> PathBuf {
+    let candidate = dir.join(safe_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = PathBuf::from(safe_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for i in 1..10_000 {
+        let name = match ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let next = dir.join(name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-copy"))
+}
+
+#[cfg(windows)]
+fn run_emergency_hotkey(host: Arc<HostRuntime>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+    const HOTKEY_ID: i32 = 0x4C59; // 'LY'
+    const VK_Q: u32 = 0x51;
+
+    unsafe {
+        if RegisterHotKey(
+            HWND::default(),
+            HOTKEY_ID,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            VK_Q,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID {
+                let h = host.clone();
+                tauri::async_runtime::spawn(async move {
+                    h.disconnect_active().await;
+                });
+            }
+        }
+        let _ = UnregisterHotKey(HWND::default(), HOTKEY_ID);
+    }
+}
