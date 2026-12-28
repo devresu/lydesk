@@ -7,6 +7,7 @@ export interface RecentConnection {
 
 export type StreamPreset = "low_latency" | "balanced" | "ultra" | "bandwidth";
 export type CaptureMode = "auto" | "gdi";
+export type TargetFps = 0 | 30 | 60 | 90 | 120 | 144 | 240;
 
 export interface PublicConfig {
   device_name: string;
@@ -23,7 +24,7 @@ export interface PublicConfig {
   theme: "dark" | "light";
   reduced_motion: boolean;
   default_preset: StreamPreset;
-  default_fps: 30 | 60;
+  default_fps: TargetFps;
   resolution_cap: 0 | 1920 | 1600 | 1280 | 960;
   capture_mode: CaptureMode;
   low_ram_mode: boolean;
@@ -67,6 +68,7 @@ export interface HostStatus {
   code: string;
   port: number;
   local_addrs: string[];
+  stun_public_ip: string | null;
   upnp_external_ip: string | null;
   upnp_status: string | null;
   relay_status: string;
@@ -170,7 +172,7 @@ export interface SettingsPatch {
   theme?: "dark" | "light";
   reduced_motion?: boolean;
   default_preset?: StreamPreset;
-  default_fps?: 30 | 60;
+  default_fps?: TargetFps;
   resolution_cap?: 0 | 1920 | 1600 | 1280 | 960;
   capture_mode?: CaptureMode;
   low_ram_mode?: boolean;

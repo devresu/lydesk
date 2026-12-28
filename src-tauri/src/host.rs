@@ -11,6 +11,7 @@ use lydesk_core::discovery::{
     bind_discovery_socket, decode_packet, send_beacon, DiscoveryPacket, PeerRegistry,
 };
 use lydesk_core::relay_proto::{read_ctrl, tune_tcp_socket, write_ctrl, RelayMessage};
+use lydesk_core::stun::discover_public_addr;
 use lydesk_core::{
     generate_code, host_handshake, normalize_code, sanitize_filename, FrameEncoder, Message,
     QualityPreset,
@@ -19,10 +20,10 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -40,6 +41,7 @@ pub struct HostStatusDto {
     pub code: String,
     pub port: u16,
     pub local_addrs: Vec<String>,
+    pub stun_public_ip: Option<String>,
     pub upnp_external_ip: Option<String>,
     pub upnp_status: Option<String>,
     pub relay_status: String, // "disabled" | "connecting" | "online" | "error: ..."
@@ -139,6 +141,7 @@ pub struct HostRuntime {
     port: RwLock<u16>,
     running: AtomicBool,
     error: RwLock<Option<String>>,
+    stun_public_ip: RwLock<Option<String>>,
     upnp_external_ip: RwLock<Option<String>>,
     upnp_status: RwLock<Option<String>>,
     relay_status: RwLock<String>,
@@ -162,6 +165,7 @@ impl HostRuntime {
             port: RwLock::new(0),
             running: AtomicBool::new(false),
             error: RwLock::new(None),
+            stun_public_ip: RwLock::new(None),
             upnp_external_ip: RwLock::new(None),
             upnp_status: RwLock::new(None),
             relay_status: RwLock::new("disabled".into()),
@@ -188,6 +192,7 @@ impl HostRuntime {
             code: self.code.read().await.clone(),
             port: *self.port.read().await,
             local_addrs: local_ipv4_addrs(),
+            stun_public_ip: self.stun_public_ip.read().await.clone(),
             upnp_external_ip: self.upnp_external_ip.read().await.clone(),
             upnp_status: self.upnp_status.read().await.clone(),
             relay_status: self.relay_status.read().await.clone(),
@@ -360,6 +365,12 @@ impl HostRuntime {
             upnp_self.try_upnp_map().await;
         });
 
+        // Public IPv4 discovery via RFC 5389 STUN (non-blocking, zero relay needed)
+        let stun_self = self.clone();
+        tokio::spawn(async move {
+            stun_self.refresh_stun().await;
+        });
+
         // Global emergency disconnect hotkey (Ctrl+Alt+Shift+Q)
         #[cfg(windows)]
         {
@@ -384,6 +395,21 @@ impl HostRuntime {
                     warn!("Host accept error: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+            }
+        }
+    }
+
+    pub async fn refresh_stun(&self) -> Option<String> {
+        match discover_public_addr().await {
+            Ok(res) => {
+                *self.stun_public_ip.write().await = Some(res.public_ip.clone());
+                self.emit_status().await;
+                Some(res.public_ip)
+            }
+            Err(_) => {
+                *self.stun_public_ip.write().await = None;
+                self.emit_status().await;
+                None
             }
         }
     }
@@ -910,7 +936,11 @@ impl HostRuntime {
         let force_gdi = cfg_snapshot.capture_mode == "gdi";
         let adaptive_q = cfg_snapshot.adaptive_quality;
         let show_cursor = cfg_snapshot.show_remote_cursor;
-        let init_fps = cfg_snapshot.default_fps.clamp(15, 60);
+        let init_fps = if cfg_snapshot.default_fps == 0 {
+            0
+        } else {
+            cfg_snapshot.default_fps.clamp(15, 240)
+        };
         let init_cap = cfg_snapshot.resolution_cap;
         let init_preset = match cfg_snapshot.default_preset.as_str() {
             "ultra" => QualityPreset::Ultra,
@@ -924,8 +954,11 @@ impl HostRuntime {
         let mon_state = Arc::new(RwLock::new((active_mon_idx, monitors.clone())));
         let quality_state = Arc::new(RwLock::new((init_preset, init_fps, init_cap)));
         let force_keyframe = Arc::new(AtomicBool::new(true));
-        let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let in_flight = Arc::new(AtomicU32::new(0));
         let last_ack_time = Arc::new(Mutex::new(Instant::now()));
+        let frame_sent_at: Arc<Mutex<VecDeque<(u32, Instant)>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+        let rtt_us = Arc::new(AtomicU32::new(8_000));
 
         // Spawn dedicated OS capture + encode thread (keeps DXGI COM thread-local & fast!)
         let cap_stop = disconnect.clone();
@@ -933,6 +966,7 @@ impl HostRuntime {
         let cap_q = quality_state.clone();
         let cap_kf = force_keyframe.clone();
         let cap_inflight = in_flight.clone();
+        let cap_rtt_us = rtt_us.clone();
         let cap_latest = latest_frame.clone();
         let cap_cursor = latest_cursor.clone();
         let cap_notify = frame_notify.clone();
@@ -943,7 +977,7 @@ impl HostRuntime {
         std::thread::Builder::new()
             .name("lydesk-capture".into())
             .spawn(move || {
-                // Lock Windows timer resolution to 1 ms so 60 FPS sleeps stay rock-solid (16.6 ms, not 15.6 ms jitter!)
+                // Lock Windows timer resolution to 1 ms so high-FPS sleeps stay rock-solid
                 let _timer_guard = HighResTimerGuard::acquire();
                 let initial_mon = monitors[0].clone();
                 let mut capturer = ScreenCapturer::new_with_mode(initial_mon.clone(), force_gdi);
@@ -951,6 +985,12 @@ impl HostRuntime {
                 let mut encoder = FrameEncoder::new(init_preset);
                 encoder.set_quality(init_preset, init_cap);
                 encoder.set_adaptive(adaptive_q);
+                let init_budget_us = if init_fps == 0 {
+                    4_166
+                } else {
+                    1_000_000 / init_fps as u32
+                };
+                encoder.set_target_budget_us(init_budget_us);
                 let mut last_q = (init_preset, init_fps, init_cap);
                 let mut last_backend = "";
                 let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
@@ -987,16 +1027,36 @@ impl HostRuntime {
                     let cur_q = *cap_q.blocking_read();
                     if cur_q != last_q {
                         encoder.set_quality(cur_q.0, cur_q.2);
+                        let budget_us = if cur_q.1 == 0 {
+                            4_166
+                        } else {
+                            1_000_000 / cur_q.1 as u32
+                        };
+                        encoder.set_target_budget_us(budget_us);
                         last_q = cur_q;
                         cap_kf.store(true, Ordering::SeqCst);
                     }
 
-                    let target_fps = cur_q.1.clamp(10, 60) as u64;
-                    let frame_interval = Duration::from_micros(1_000_000 / target_fps);
+                    let raw_fps = cur_q.1;
+                    let uncapped = raw_fps == 0;
+                    let target_fps = if uncapped {
+                        0u64
+                    } else {
+                        raw_fps.clamp(15, 240) as u64
+                    };
+                    let eff_fps = if uncapped { 240.0f32 } else { target_fps as f32 };
+                    let frame_interval = if uncapped {
+                        Duration::from_micros(4_166)
+                    } else {
+                        Duration::from_micros(1_000_000 / target_fps)
+                    };
+                    let cursor_interval = Duration::from_micros(
+                        (1_000_000.0 / eff_fps).round().clamp(4_000.0, 16_000.0) as u64,
+                    );
 
-                    // Coalesced cursor capture (at most 60 Hz; shape changes sent reliably via control queue,
-                    // position-only moves overwrite 1-slot latest_cursor so they NEVER starve video frames!)
-                    if show_cursor && last_cursor_emit.elapsed() >= Duration::from_millis(16) {
+                    // Coalesced cursor capture (scales with target FPS up to 240 Hz; shape changes go reliably
+                    // via control queue, position-only moves overwrite 1-slot latest_cursor so video never starves!)
+                    if show_cursor && last_cursor_emit.elapsed() >= cursor_interval {
                         if let Some(cursor) = capturer.capture_cursor() {
                             last_cursor_emit = Instant::now();
                             let has_shape = cursor.shape.is_some();
@@ -1016,13 +1076,17 @@ impl HostRuntime {
                         }
                     }
 
-                    // Credit-based backpressure (max 3 unacked frames keeps 60 FPS smooth even on 20 ms RTT!)
+                    // RTT-adaptive BDP credit window (3..=12 unacked frames):
+                    // Keeps cross-country high-RTT links running at full target FPS instead of stalling at 37 FPS.
+                    let rtt_secs =
+                        (cap_rtt_us.load(Ordering::Relaxed).max(2_000) as f32) / 1_000_000.0;
+                    let max_inflight = ((eff_fps * rtt_secs * 1.4).ceil() as u32).clamp(3, 12);
                     let inflight_now = cap_inflight.load(Ordering::Acquire);
-                    if inflight_now >= 3 {
+                    if inflight_now >= max_inflight {
                         let stalled = cap_last_ack
                             .blocking_lock()
                             .elapsed()
-                            > Duration::from_millis(450);
+                            > Duration::from_millis(600);
                         if !stalled {
                             std::thread::sleep(Duration::from_millis(1));
                             continue;
@@ -1031,7 +1095,11 @@ impl HostRuntime {
                     }
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
-                        (frame_interval.as_millis() as u32).clamp(2, 8)
+                        if uncapped {
+                            4
+                        } else {
+                            (frame_interval.as_millis() as u32).clamp(1, 8)
+                        }
                     } else {
                         0
                     };
@@ -1071,9 +1139,15 @@ impl HostRuntime {
                         }
                     }
 
-                    let spent = frame_start.elapsed();
-                    if frame_interval > spent {
-                        std::thread::sleep(frame_interval - spent);
+                    if uncapped {
+                        if capturer.active_backend() != "DXGI" {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    } else {
+                        let spent = frame_start.elapsed();
+                        if frame_interval > spent {
+                            std::thread::sleep(frame_interval - spent);
+                        }
                     }
                 }
                 encoder.release_buffers();
@@ -1087,6 +1161,7 @@ impl HostRuntime {
         let wr_latest = latest_frame.clone();
         let wr_cursor = latest_cursor.clone();
         let wr_notify = frame_notify.clone();
+        let wr_sent_at = frame_sent_at.clone();
         let writer_task = tokio::spawn(async move {
             loop {
                 if wr_stop.load(Ordering::Relaxed) {
@@ -1107,6 +1182,13 @@ impl HostRuntime {
                 // 2) Latest video frame (guaranteed turn even under heavy cursor/control activity!)
                 let pending_frame = wr_latest.lock().await.take();
                 if let Some(frame_msg) = pending_frame {
+                    if let Message::VideoFrame(ref vf) = frame_msg {
+                        let mut q = wr_sent_at.lock().await;
+                        if q.len() >= 32 {
+                            q.pop_front();
+                        }
+                        q.push_back((vf.frame_id, Instant::now()));
+                    }
                     if writer.send(&frame_msg).await.is_err() {
                         wr_stop.store(true, Ordering::SeqCst);
                         break;
@@ -1200,12 +1282,36 @@ impl HostRuntime {
             };
 
             match msg {
-                Message::FrameAck { .. } => {
-                    let prev = in_flight.load(Ordering::Acquire);
-                    if prev > 0 {
-                        in_flight.fetch_sub(1, Ordering::AcqRel);
-                    }
+                Message::FrameAck { frame_id, .. } => {
+                    let _ = in_flight.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                        v.checked_sub(1)
+                    });
                     *last_ack_time.lock().await = Instant::now();
+                    let sample_us = {
+                        let mut q = frame_sent_at.lock().await;
+                        let mut found = None;
+                        while let Some((fid, ts)) = q.front().copied() {
+                            if fid < frame_id {
+                                q.pop_front();
+                            } else if fid == frame_id {
+                                q.pop_front();
+                                found = Some(ts.elapsed().as_micros().min(2_000_000) as u32);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(s_us) = sample_us {
+                        let prev_rtt = rtt_us.load(Ordering::Relaxed);
+                        let ewma = if prev_rtt == 0 {
+                            s_us
+                        } else {
+                            ((prev_rtt as u64 * 3 + s_us as u64) / 4) as u32
+                        };
+                        rtt_us.store(ewma.clamp(1_000, 1_000_000), Ordering::Relaxed);
+                    }
                 }
                 Message::RequestKeyframe => {
                     force_keyframe.store(true, Ordering::SeqCst);
@@ -1223,7 +1329,12 @@ impl HostRuntime {
                     target_fps,
                     max_width,
                 } => {
-                    *quality_state.write().await = (preset, target_fps.clamp(10, 60), max_width);
+                    let clamped_fps = if target_fps == 0 {
+                        0
+                    } else {
+                        target_fps.clamp(15, 240)
+                    };
+                    *quality_state.write().await = (preset, clamped_fps, max_width);
                 }
                 Message::Input(ev) => {
                     if !perms.read().await.allow_control {
@@ -1294,25 +1405,43 @@ impl HostRuntime {
                         }
                     }
                 }
-                Message::FileChunk { id, data, .. } => {
+                Message::FileChunk { id, offset, data } => {
+                    let mut abort_err: Option<(PathBuf, String)> = None;
                     if let Some((path, f, max_size, received, _, hasher)) = incoming_files.get_mut(&id) {
-                        let next_total = received.saturating_add(data.len() as u64);
-                        if next_total > *max_size || next_total > MAX_RECEIVED_FILE_BYTES {
-                            let bad_path = path.clone();
-                            incoming_files.remove(&id);
-                            let _ = tokio::fs::remove_file(&bad_path).await;
-                            let _ = out_tx
-                                .send(Message::FileAck {
-                                    id,
-                                    accepted: false,
-                                    saved_path: None,
-                                    error: Some("Transfer aborted: exceeded declared file size".into()),
-                                })
-                                .await;
-                        } else if f.write_all(&data).await.is_ok() {
-                            *received = next_total;
-                            hasher.update(&data);
+                        if offset != *received {
+                            abort_err = Some((
+                                path.clone(),
+                                "Transfer aborted: out-of-order file chunk".into(),
+                            ));
+                        } else {
+                            let next_total = received.saturating_add(data.len() as u64);
+                            if next_total > *max_size || next_total > MAX_RECEIVED_FILE_BYTES {
+                                abort_err = Some((
+                                    path.clone(),
+                                    "Transfer aborted: exceeded declared file size".into(),
+                                ));
+                            } else if let Err(e) = f.write_all(&data).await {
+                                abort_err = Some((
+                                    path.clone(),
+                                    format!("Transfer aborted: disk write failed ({e})"),
+                                ));
+                            } else {
+                                *received = next_total;
+                                hasher.update(&data);
+                            }
                         }
+                    }
+                    if let Some((bad_path, err_msg)) = abort_err {
+                        incoming_files.remove(&id);
+                        let _ = tokio::fs::remove_file(&bad_path).await;
+                        let _ = out_tx
+                            .send(Message::FileAck {
+                                id,
+                                accepted: false,
+                                saved_path: None,
+                                error: Some(err_msg),
+                            })
+                            .await;
                     }
                 }
                 Message::FileComplete { id } => {
@@ -1388,13 +1517,16 @@ impl HostRuntime {
             }
         }
 
-        // Cleanup: release all held keys/buttons, lift privacy curtain, & clear active session!
+        // Cleanup: release all held keys/buttons, lift privacy curtain, remove partial files, & clear session!
         injector.release_all();
         *curtain_slot.lock().await = None;
         disconnect.store(true, Ordering::SeqCst);
         clip_task.abort();
         writer_task.abort();
-        drop(incoming_files);
+        for (_, (path, f, ..)) in incoming_files.drain() {
+            drop(f);
+            let _ = tokio::fs::remove_file(&path).await;
+        }
         {
             let mut active = self.active_session.lock().await;
             *active = None;

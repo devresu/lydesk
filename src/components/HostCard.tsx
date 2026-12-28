@@ -25,14 +25,26 @@ export function HostCard({
 
   const code = status?.code ?? "-----";
   const chars = code.padEnd(5, "-").slice(0, 5).split("");
-  const primaryIp = status?.upnp_external_ip ?? status?.local_addrs?.[0] ?? "127.0.0.1";
+  const wanIp = status?.upnp_external_ip ?? status?.stun_public_ip ?? null;
+  const primaryIp = wanIp ?? status?.local_addrs?.[0] ?? "127.0.0.1";
   const directEndpoint = status?.port ? `${primaryIp}:${status.port}` : "Starting…";
   const inviteString = status?.port ? `${code}@${directEndpoint}` : code;
+  const endpointTag = status?.upnp_external_ip
+    ? "UPnP WAN"
+    : status?.stun_public_ip
+    ? "STUN WAN"
+    : "Local IP";
+  const endpointTitle = status?.upnp_external_ip
+    ? "Router port-forwarded automatically via UPnP"
+    : status?.stun_public_ip
+    ? "Public IP discovered via STUN (port-forward or configure a relay to connect across NAT)"
+    : "Local network IPv4 address";
 
   const badgeText = (() => {
     if (!status?.running) return "STARTING";
     if (status.error) return "ERROR";
     if (status.relay_status === "online") return `PORT ${status.port} · RELAY`;
+    if (status.upnp_external_ip) return `PORT ${status.port} · WAN`;
     return `PORT ${status.port} · LAN`;
   })();
 
@@ -119,14 +131,12 @@ export function HostCard({
           </button>
         </div>
 
-        <div className="endpoint-strip">
+        <div className="endpoint-strip" title={endpointTitle}>
           <span className="endpoint-text">
             <Wifi size={12} />
             {directEndpoint}
           </span>
-          <span className="endpoint-tag">
-            {status?.upnp_external_ip ? "UPnP WAN" : "Local IP"}
-          </span>
+          <span className="endpoint-tag">{endpointTag}</span>
         </div>
       </div>
 

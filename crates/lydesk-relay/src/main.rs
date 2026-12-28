@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, Mutex, Semaphore};
 use tracing::{info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELAY_COPY_BUF_BYTES: usize = 64 * 1024;
+const RELAY_COPY_BUF_BYTES: usize = 128 * 1024;
 const HOST_TTL: Duration = Duration::from_secs(90);
 const BRIDGE_TTL: Duration = Duration::from_secs(30);
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);

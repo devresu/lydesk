@@ -43,6 +43,7 @@ pub struct FrameEncoder {
     max_width: u16,
     last_jpeg_quality: u8,
     adaptive: bool,
+    target_budget_us: u32,
 }
 
 impl FrameEncoder {
@@ -57,7 +58,12 @@ impl FrameEncoder {
             max_width: preset.default_max_width(),
             last_jpeg_quality: preset.jpeg_quality(),
             adaptive: true,
+            target_budget_us: 16_666,
         }
+    }
+
+    pub fn set_target_budget_us(&mut self, budget_us: u32) {
+        self.target_budget_us = budget_us.clamp(2_000, 50_000);
     }
 
     pub fn set_quality(&mut self, preset: QualityPreset, max_width: u16) {
@@ -258,12 +264,14 @@ impl FrameEncoder {
         self.frame_id = self.frame_id.wrapping_add(1);
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
-        // Steer adaptive JPEG quality to stay comfortably inside the 16.67 ms 60 FPS frame budget.
+        // Steer adaptive JPEG quality to stay inside the target FPS encode budget.
         if self.adaptive {
             let target_q = self.preset.jpeg_quality();
-            if encode_us > 11_000 && self.last_jpeg_quality > 46 {
-                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(46);
-            } else if encode_us < 6_000 && self.last_jpeg_quality < target_q {
+            let high_thresh = (self.target_budget_us as u64 * 68 / 100) as u32;
+            let low_thresh = (self.target_budget_us as u64 * 35 / 100) as u32;
+            if encode_us > high_thresh && self.last_jpeg_quality > 44 {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(44);
+            } else if encode_us < low_thresh && self.last_jpeg_quality < target_q {
                 self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(2).min(target_q);
             }
         }
@@ -352,8 +360,8 @@ fn encode_single_tile(
     let mut is_solid = true;
     let mut table = [u32::MAX; 64];
     let mut unique = 0usize;
-    let mut rgb = Vec::with_capacity(w * h * 3);
 
+    // Fast zero-allocation classify pass (skips 12 KB RGB heap alloc on solid & fast JPEG tiles!)
     for row in y..(y + h) {
         let mut off = row * stride + x * 4;
         for _ in 0..w {
@@ -364,17 +372,19 @@ fn encode_single_tile(
             if b != b0 || g != g0 || r != r0 {
                 is_solid = false;
             }
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-            if unique < 28 {
+            if unique <= 24 {
                 let key = ((r as u32 >> 2) << 12) | ((g as u32 >> 2) << 6) | (b as u32 >> 2);
                 let slot = ((key.wrapping_mul(2654435761)) >> 26) as usize;
                 if table[slot] != key {
                     table[slot] = key;
                     unique += 1;
                 }
+            } else if !is_solid {
+                break;
             }
+        }
+        if !is_solid && unique > 24 {
+            break;
         }
     }
 
@@ -388,7 +398,22 @@ fn encode_single_tile(
         });
     }
 
+    let build_rgb = || -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for row in y..(y + h) {
+            let mut off = row * stride + x * 4;
+            for _ in 0..w {
+                rgb.push(bgra[off + 2]);
+                rgb.push(bgra[off + 1]);
+                rgb.push(bgra[off]);
+                off += 4;
+            }
+        }
+        rgb
+    };
+
     if unique <= 24 {
+        let rgb = build_rgb();
         let compressed = lz4_flex::compress_prepend_size(&rgb);
         return Ok(EncodedTile {
             x: x as u16,
@@ -411,6 +436,7 @@ fn encode_single_tile(
         TileData::Jpeg(jpeg)
     } else {
         // If LZ4 beats JPEG (sharp high-contrast UI/IDE with anti-aliased fonts), prefer lossless!
+        let rgb = build_rgb();
         let lz4 = lz4_flex::compress_prepend_size(&rgb);
         if lz4.len() <= jpeg.len() * 11 / 10 {
             TileData::Lz4Rgb(lz4)

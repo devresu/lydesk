@@ -263,7 +263,11 @@ impl ViewerRuntime {
             "low_latency" => QualityPreset::LowLatency,
             _ => QualityPreset::Balanced,
         };
-        let init_fps = cfg.default_fps.clamp(15, 60);
+        let init_fps = if cfg.default_fps == 0 {
+            0
+        } else {
+            cfg.default_fps.clamp(15, 240)
+        };
         let init_cap = cfg.resolution_cap;
         let low_ram_on = cfg.low_ram_mode;
         let _ = out_tx.send(Message::RequestKeyframe).await;
@@ -292,7 +296,7 @@ impl ViewerRuntime {
         let ui_out = out_tx.clone();
         let ui_task = tokio::spawn(async move {
             let mut pending_move: Option<(u16, u16)> = None;
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(8));
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(4));
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -396,7 +400,11 @@ impl ViewerRuntime {
         let mut end_reason: Option<String> = None;
 
         tokio::spawn(async move {
+            let mut stats_interval = tokio::time::interval(Duration::from_millis(500));
+            stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            stats_interval.tick().await;
             let mut stats_tick = Instant::now();
+            let mut last_msg_at = Instant::now();
             let mut frames_in_window = 0u32;
             let mut bytes_in_window = 0usize;
             let mut last_rtt_ms = 0.0f32;
@@ -409,16 +417,49 @@ impl ViewerRuntime {
                 if disconnect.load(Ordering::Relaxed) {
                     break;
                 }
-                let recv = tokio::time::timeout(Duration::from_secs(20), reader.recv()).await;
-                let msg = match recv {
-                    Ok(Ok(m)) => m,
-                    Ok(Err(e)) => {
-                        end_reason = Some(format!("Disconnected: {e}"));
-                        break;
+                let msg = tokio::select! {
+                    _ = stats_interval.tick() => {
+                        if last_msg_at.elapsed() >= Duration::from_secs(20) {
+                            end_reason = Some("Host connection timed out".into());
+                            break;
+                        }
+                        let elapsed = stats_tick.elapsed().as_secs_f32().max(0.001);
+                        let fps = frames_in_window as f32 / elapsed;
+                        let kbps = (bytes_in_window as f32 * 8.0) / 1000.0 / elapsed;
+                        let _ = me.app.emit(
+                            "viewer-stats",
+                            ViewerStatsDto {
+                                fps,
+                                rtt_ms: last_rtt_ms,
+                                bitrate_kbps: kbps,
+                                capture_ms: last_cap_ms,
+                                encode_ms: last_enc_ms,
+                                decode_ms: last_decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
+                                width: last_res.0,
+                                height: last_res.1,
+                                src_width: last_res.2,
+                                src_height: last_res.3,
+                                dropped_frames,
+                                transport_mode: stats_transport.clone(),
+                                codec_name: stats_codec.clone(),
+                            },
+                        );
+                        frames_in_window = 0;
+                        bytes_in_window = 0;
+                        stats_tick = Instant::now();
+                        continue;
                     }
-                    Err(_) => {
-                        end_reason = Some("Host connection timed out".into());
-                        break;
+                    recv = reader.recv() => {
+                        match recv {
+                            Ok(m) => {
+                                last_msg_at = Instant::now();
+                                m
+                            }
+                            Err(e) => {
+                                end_reason = Some(format!("Disconnected: {e}"));
+                                break;
+                            }
+                        }
                     }
                 };
 
@@ -524,33 +565,6 @@ impl ViewerRuntime {
                     }
                     _ => {}
                 }
-
-                let elapsed = stats_tick.elapsed().as_secs_f32();
-                if elapsed >= 0.5 {
-                    let fps = frames_in_window as f32 / elapsed;
-                    let kbps = (bytes_in_window as f32 * 8.0) / 1000.0 / elapsed;
-                    let _ = me.app.emit(
-                        "viewer-stats",
-                        ViewerStatsDto {
-                            fps,
-                            rtt_ms: last_rtt_ms,
-                            bitrate_kbps: kbps,
-                            capture_ms: last_cap_ms,
-                            encode_ms: last_enc_ms,
-                            decode_ms: last_decode_us.load(Ordering::Relaxed) as f32 / 1000.0,
-                            width: last_res.0,
-                            height: last_res.1,
-                            src_width: last_res.2,
-                            src_height: last_res.3,
-                            dropped_frames,
-                            transport_mode: stats_transport.clone(),
-                            codec_name: stats_codec.clone(),
-                        },
-                    );
-                    frames_in_window = 0;
-                    bytes_in_window = 0;
-                    stats_tick = Instant::now();
-                }
             }
 
             disconnect.store(true, Ordering::SeqCst);
@@ -631,12 +645,12 @@ impl ViewerRuntime {
                                 }
                             }
                         });
-                        // Wait up to 900ms for instant LAN response
-                        for _ in 0..18 {
+                        // Wait up to 700ms for instant LAN response (25 ms poll)
+                        for _ in 0..28 {
                             if self.peers.lookup(code).is_some() {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                         recv_task.abort();
                     }
@@ -701,18 +715,29 @@ impl ViewerRuntime {
                             bridge_id,
                             ..
                         } => {
-                            // Try direct connect to candidate addresses briefly first (lowest latency!)
+                            // Happy-Eyeballs parallel race: dial all local + public direct candidates simultaneously
                             let mut candidates = host_local_addrs;
                             if let Some(pa) = host_public_addr {
-                                candidates.push(pa);
+                                if !candidates.contains(&pa) {
+                                    candidates.push(pa);
+                                }
                             }
-                            for cand in candidates {
-                                if let Ok(Ok(stream)) = tokio::time::timeout(
-                                    Duration::from_millis(900),
-                                    TcpStream::connect(&cand),
-                                )
-                                .await
-                                {
+                            if !candidates.is_empty() {
+                                let mut join_set = tokio::task::JoinSet::new();
+                                for cand in candidates {
+                                    join_set.spawn(async move { TcpStream::connect(&cand).await });
+                                }
+                                let race = tokio::time::timeout(Duration::from_millis(650), async {
+                                    while let Some(res) = join_set.join_next().await {
+                                        if let Ok(Ok(stream)) = res {
+                                            return Some(stream);
+                                        }
+                                    }
+                                    None
+                                })
+                                .await;
+                                join_set.abort_all();
+                                if let Ok(Some(stream)) = race {
                                     tune_tcp_socket(&stream);
                                     return Ok((stream, code.clone(), "Direct P2P".into()));
                                 }
@@ -839,8 +864,11 @@ impl ViewerRuntime {
     }
 
     pub async fn send_shortcut(&self, shortcut: String) -> Result<(), String> {
-        let guard = self.active.lock().await;
-        let av = guard.as_ref().ok_or("No active session")?;
+        let tx = {
+            let guard = self.active.lock().await;
+            let av = guard.as_ref().ok_or("No active session")?;
+            av.out_tx.clone()
+        };
         let keys: Vec<(u16, bool)> = match shortcut.as_str() {
             "win" => vec![(0x5B, true)],
             "alt_tab" => vec![(0x12, false), (0x09, false)],
@@ -851,8 +879,7 @@ impl ViewerRuntime {
             _ => return Err("Unknown shortcut".into()),
         };
         for &(vk, ext) in &keys {
-            let _ = av
-                .out_tx
+            let _ = tx
                 .send(Message::Input(InputEvent::Key {
                     vk,
                     scan: 0,
@@ -863,8 +890,7 @@ impl ViewerRuntime {
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
         for &(vk, ext) in keys.iter().rev() {
-            let _ = av
-                .out_tx
+            let _ = tx
                 .send(Message::Input(InputEvent::Key {
                     vk,
                     scan: 0,
@@ -897,6 +923,9 @@ impl ViewerRuntime {
         let (id, tx) = {
             let guard = self.active.lock().await;
             let av = guard.as_ref().ok_or("No active session")?;
+            if av.out_tx.is_closed() {
+                return Err("Session closed".into());
+            }
             let id = av.next_file_id.fetch_add(1, Ordering::Relaxed);
             (id, av.out_tx.clone())
         };

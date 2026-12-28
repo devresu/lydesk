@@ -1,0 +1,10 @@
+services:
+  - type: pserv
+    name: lydesk-relay
+    runtime: docker
+    dockerfilePath: ./Dockerfile.relay
+    envVars:
+      - key: LYDESK_RELAY_BIND
+        value: 0.0.0.0:47922
+      - key: LYDESK_RELAY_HEALTH_BIND
+        value: 0.0.0.0:47923

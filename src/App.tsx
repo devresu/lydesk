@@ -37,7 +37,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   theme: "dark",
   reduced_motion: false,
   default_preset: "low_latency",
-  default_fps: 60,
+  default_fps: 120,
   resolution_cap: 1600,
   capture_mode: "auto",
   low_ram_mode: false,
@@ -283,14 +283,14 @@ export default function App() {
           <div>
             <h1 className="hero-title">Direct remote desktop.</h1>
             <p className="hero-sub">
-              End-to-end encrypted 60 FPS screen sharing with instant 5-character codes.
+              End-to-end encrypted high-FPS screen sharing for LAN and across the Internet.
             </p>
           </div>
           <span className="hero-badge">
             {config.default_preset === "low_latency"
               ? "LOW LATENCY"
               : config.default_preset.toUpperCase()}{" "}
-            · {config.default_fps} FPS
+            · {config.default_fps === 0 ? "UNCAPPED" : `${config.default_fps} FPS`}
           </span>
         </div>
 
@@ -340,7 +340,7 @@ export default function App() {
             {memLabel}
           </button>
           <span className="footer-dot">·</span>
-          <span>LYD1 Hybrid · v1.4.0</span>
+          <span>LYD1 Hybrid · v1.5.0</span>
         </div>
       </footer>
 

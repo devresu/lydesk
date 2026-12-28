@@ -51,7 +51,7 @@ fn default_preset() -> String {
     "low_latency".to_string()
 }
 fn default_fps() -> u8 {
-    60
+    120
 }
 fn default_res_cap() -> u16 {
     1600
@@ -75,7 +75,9 @@ impl Default for AppConfig {
             default_allow_files: true,
             passcode_salt_hex: None,
             passcode_hash_hex: None,
-            relay_server: String::new(),
+            relay_server: option_env!("LYDESK_DEFAULT_RELAY")
+                .unwrap_or("")
+                .to_string(),
             relay_key: String::new(),
             enable_upnp: false,
             theme: "dark".to_string(),

@@ -201,7 +201,7 @@ async fn save_settings(
             }
         }
         if let Some(v) = patch.default_fps {
-            if matches!(v, 30 | 60) {
+            if matches!(v, 0 | 30 | 60 | 90 | 120 | 144 | 240) {
                 cfg.default_fps = v;
             }
         }
@@ -246,6 +246,11 @@ async fn save_settings(
     }
     state.host.emit_status().await;
     Ok(public)
+}
+
+#[tauri::command]
+async fn refresh_stun(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state.host.refresh_stun().await)
 }
 
 #[tauri::command]
@@ -486,6 +491,7 @@ pub fn run() {
             host_set_curtain,
             host_update_permissions,
             save_settings,
+            refresh_stun,
             test_relay,
             remove_recent,
             connect_remote,

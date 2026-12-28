@@ -1,0 +1,24 @@
+# One-command deploy to Fly.io: `fly launch --copy-config`
+app = "lydesk-relay"
+primary_region = "ord"
+
+[build]
+  dockerfile = "Dockerfile.relay"
+
+[env]
+  LYDESK_RELAY_BIND = "0.0.0.0:47922"
+  LYDESK_RELAY_HEALTH_BIND = "0.0.0.0:47923"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 47922
+  [[services.ports]]
+    port = 47922
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 47923
+  [[services.http_checks]]
+    interval = 15000
+    timeout = 3000
+    path = "/healthz"

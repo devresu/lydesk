@@ -31,6 +31,7 @@ import {
 import type {
   FileTransferProgress,
   StreamPreset,
+  TargetFps,
   ViewerSession,
   ViewerStats,
 } from "../types";
@@ -41,7 +42,7 @@ type OpenMenu = "none" | "privacy" | "cursors" | "more" | "shortcuts";
 interface Props {
   session: ViewerSession;
   defaultPreset: StreamPreset;
-  defaultFps: 30 | 60;
+  defaultFps: TargetFps;
   defaultCap: 0 | 1920 | 1600 | 1280 | 960;
   streamPort: number;
   streamToken: string;
@@ -83,6 +84,7 @@ export function ViewerSessionView({
 
   const [fitMode, setFitMode] = useState<"fit" | "actual">("fit");
   const [preset, setPreset] = useState<StreamPreset>(defaultPreset);
+  const [targetFps, setTargetFps] = useState<TargetFps>(defaultFps);
   const [dockVisible, setDockVisible] = useState(true);
   const [dockPinned, setDockPinned] = useState(true);
   const [showStats, setShowStats] = useState(true);
@@ -282,8 +284,8 @@ export function ViewerSessionView({
     if (!canSendInput) return;
     const now = performance.now();
     lastLocalMoveAtRef.current = now;
-    // Coalesce outgoing network mouse packets to ~125 Hz (8 ms) so gaming mice never saturate the stream
-    if (now - lastSentMoveAtRef.current < 8) return;
+    // Coalesce outgoing network mouse packets to ~250 Hz (4 ms) for silky high-Hz cursor tracking
+    if (now - lastSentMoveAtRef.current < 4) return;
     const c = normalizedCoords(e.clientX, e.clientY);
     if (!c) return;
     const prev = lastSentCoordsRef.current;
@@ -355,18 +357,26 @@ export function ViewerSessionView({
     }
   }
 
-  async function handleQualityChange(next: StreamPreset) {
+  async function handleQualityChange(next: StreamPreset, nextFps?: TargetFps) {
+    const fpsToUse: TargetFps = nextFps ?? (next === "bandwidth" ? 30 : targetFps);
     setPreset(next);
-    const cfg =
+    setTargetFps(fpsToUse);
+    const maxWidth =
       next === "ultra"
-        ? { preset: "ultra", targetFps: 60, maxWidth: 0 }
+        ? 0
         : next === "low_latency"
-        ? { preset: "low_latency", targetFps: 60, maxWidth: Math.min(defaultCap || 1600, 1600) }
+        ? Math.min(defaultCap || 1600, 1600)
         : next === "bandwidth"
-        ? { preset: "bandwidth", targetFps: 30, maxWidth: 1280 }
-        : { preset: "balanced", targetFps: defaultFps, maxWidth: defaultCap || 1920 };
-    await invoke("set_quality", cfg);
-    flashToast(`Stream profile: ${next === "low_latency" ? "Fast" : next}`);
+        ? 1280
+        : defaultCap || 1920;
+    await invoke("set_quality", {
+      preset: next,
+      targetFps: fpsToUse,
+      maxWidth,
+    });
+    const label = next === "low_latency" ? "Fast" : next;
+    const fpsLabel = fpsToUse === 0 ? "Max Hz" : `${fpsToUse} FPS`;
+    flashToast(`Stream: ${label} · ${fpsLabel}`);
   }
 
   async function handleMonitorChange(idx: number) {
@@ -577,7 +587,7 @@ export function ViewerSessionView({
           </div>
           <div className="stats-foot">
             {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`} ·{" "}
-            {stats.transport_mode} · Dual cursor ({cursorMode})
+            Cap {targetFps === 0 ? "Max" : `${targetFps} Hz`} · {stats.transport_mode} · Dual cursor ({cursorMode})
             {session.privacy_curtain ? " · Host blanked" : ""}
             {!session.allow_control ? " · View Only" : controlPaused ? " · Paused" : ""}
           </div>
@@ -860,10 +870,23 @@ export function ViewerSessionView({
           onChange={(e) => void handleQualityChange(e.target.value as StreamPreset)}
           title="Stream quality preset"
         >
-          <option value="low_latency">Fast · 60</option>
+          <option value="low_latency">Fast</option>
           <option value="balanced">Balanced</option>
           <option value="ultra">Ultra</option>
           <option value="bandwidth">Saver</option>
+        </select>
+
+        <select
+          className="dock-select"
+          value={targetFps}
+          onChange={(e) => void handleQualityChange(preset, Number(e.target.value) as TargetFps)}
+          title="Target frame rate (Max = uncapped monitor Hz)"
+        >
+          <option value={60}>60 fps</option>
+          <option value={120}>120 fps</option>
+          <option value={144}>144 fps</option>
+          <option value={240}>240 fps</option>
+          <option value={0}>Max</option>
         </select>
 
         <button

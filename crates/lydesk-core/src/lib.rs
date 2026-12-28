@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod protocol;
 pub mod relay_proto;
+pub mod stun;
 
 pub use address::{
     parse_target, AddressError, ParsedTarget, DEFAULT_DISCOVERY_PORT, DEFAULT_HOST_PORT,

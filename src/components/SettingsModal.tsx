@@ -20,6 +20,7 @@ import type {
   RelayTestResult,
   SettingsPatch,
   StreamPreset,
+  TargetFps,
 } from "../types";
 
 export type SettingsTab = "general" | "performance" | "security" | "network";
@@ -61,7 +62,7 @@ export function SettingsModal({
   const [theme, setTheme] = useState<"dark" | "light">(config.theme);
   const [reducedMotion, setReducedMotion] = useState(config.reduced_motion);
   const [preset, setPreset] = useState<StreamPreset>(config.default_preset);
-  const [fps, setFps] = useState<30 | 60>(config.default_fps);
+  const [fps, setFps] = useState<TargetFps>(config.default_fps);
   const [resCap, setResCap] = useState<0 | 1920 | 1600 | 1280 | 960>(config.resolution_cap);
   const [captureMode, setCaptureMode] = useState<CaptureMode>(config.capture_mode);
   const [lowRamMode, setLowRamMode] = useState(config.low_ram_mode);
@@ -71,6 +72,8 @@ export function SettingsModal({
   const [trimming, setTrimming] = useState(false);
   const [relayTest, setRelayTest] = useState<RelayTestResult | null>(null);
   const [testingRelay, setTestingRelay] = useState(false);
+  const [refreshingStun, setRefreshingStun] = useState(false);
+  const [stunIpOverride, setStunIpOverride] = useState<string | null | undefined>(undefined);
 
   useEffect(() => {
     void onRefreshMemory();
@@ -91,6 +94,18 @@ export function SettingsModal({
       setRelayTest({ ok: false, rtt_ms: null, error: String(e) });
     } finally {
       setTestingRelay(false);
+    }
+  }
+
+  async function handleRefreshStun() {
+    setRefreshingStun(true);
+    try {
+      const ip = await invoke<string | null>("refresh_stun");
+      setStunIpOverride(ip);
+    } catch {
+      setStunIpOverride(null);
+    } finally {
+      setRefreshingStun(false);
     }
   }
 
@@ -156,7 +171,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v1.4.0</span>
+            <span>v1.5.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -245,23 +260,27 @@ export function SettingsModal({
                 <div className="setting-row">
                   <div>
                     <strong>Target frame rate</strong>
-                    <small>60 FPS uses a 1 ms Windows timer for smooth pacing</small>
+                    <small>Max removes the software FPS cap and paces to monitor Hz</small>
                   </div>
                   <div className="segmented">
-                    <button
-                      type="button"
-                      className={fps === 30 ? "active" : ""}
-                      onClick={() => setFps(30)}
-                    >
-                      30 FPS
-                    </button>
-                    <button
-                      type="button"
-                      className={fps === 60 ? "active" : ""}
-                      onClick={() => setFps(60)}
-                    >
-                      60 FPS
-                    </button>
+                    {(
+                      [
+                        { v: 60, l: "60" },
+                        { v: 120, l: "120" },
+                        { v: 144, l: "144" },
+                        { v: 240, l: "240" },
+                        { v: 0, l: "Max" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.v}
+                        type="button"
+                        className={fps === opt.v ? "active" : ""}
+                        onClick={() => setFps(opt.v)}
+                      >
+                        {opt.l}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -428,7 +447,7 @@ export function SettingsModal({
                 <div className="setting-row">
                   <div>
                     <strong>Adaptive quality & remote cursor</strong>
-                    <small>Dynamically tunes JPEG quality to stay inside the 16.6 ms frame budget</small>
+                    <small>Dynamically tunes JPEG quality to stay inside your target frame budget</small>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                     <label className="switch-label">
@@ -579,15 +598,44 @@ export function SettingsModal({
             {tab === "network" && (
               <>
                 <div className="mem-card" style={{ gap: 10 }}>
-                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                  <div className="mem-card-top">
+                    <div className="row-with-icon">
+                      <Globe size={14} />
+                      <strong>Reachability Paths</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-chip"
+                      onClick={() => void handleRefreshStun()}
+                      disabled={refreshingStun}
+                    >
+                      <RefreshCw size={11.5} className={refreshingStun ? "spinning" : ""} />
+                      Refresh STUN
+                    </button>
+                  </div>
+                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr 1fr" }}>
                     <div>
-                      <span className="mem-k">Host Port</span>
-                      <span className="mem-v mono">{hostStatus?.port ?? config.host_port}</span>
+                      <span className="mem-k">LAN Discovery</span>
+                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                        {hostStatus?.local_addrs?.[0] ?? "127.0.0.1"}:{hostStatus?.port ?? config.host_port}
+                      </span>
                     </div>
                     <div>
-                      <span className="mem-k">Local IPv4</span>
-                      <span className="mem-v mono">
-                        {hostStatus?.local_addrs?.[0] ?? "127.0.0.1"}
+                      <span className="mem-k">Public STUN</span>
+                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                        {(stunIpOverride !== undefined ? stunIpOverride : hostStatus?.stun_public_ip) ?? "Not detected"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="mem-k">Relay Server</span>
+                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                        {hostStatus?.relay_status === "online"
+                          ? "Online"
+                          : hostStatus?.relay_status === "connecting"
+                          ? "Connecting"
+                          : hostStatus?.relay_status?.startsWith("error:")
+                          ? "Error"
+                          : "Disabled"}
                       </span>
                     </div>
                   </div>
@@ -615,7 +663,7 @@ export function SettingsModal({
                     </button>
                   </div>
                   <span className="field-hint">
-                    Leave blank for zero-config LAN discovery and direct IP connections. Host the bundled lydesk-relay server to connect 5-character codes across the Internet.
+                    Leave blank for zero-config LAN discovery and direct IP connections. Deploy the bundled lydesk-relay server across the Internet using fly.toml, railway.json, or render.yaml to connect 5-character codes nationwide.
                   </span>
                   {relayTest && (
                     <div className="inline-alert" style={{ marginTop: 2 }}>
