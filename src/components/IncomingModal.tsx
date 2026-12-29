@@ -22,21 +22,9 @@ export function IncomingModal({ request, onRespond }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="modal">
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 14 }}>
-          <div
-            style={{
-              width: 40,
-              height: 40,
-              borderRadius: 10,
-              background: "var(--surface-2)",
-              border: "1px solid var(--border-strong)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Incoming Connection">
+        <div className="modal-head-main">
+          <div className="modal-icon">
             <ShieldAlert size={19} />
           </div>
           <div>
@@ -48,42 +36,41 @@ export function IncomingModal({ request, onRespond }: Props) {
           </div>
         </div>
 
-        <div className="progress-track" style={{ background: "var(--surface-3)" }}>
+        <div className="progress-track">
           <div
             className="progress-fill"
-            style={{ width: `${pct}%`, background: "var(--fg)", transition: "width 1s linear" }}
+            style={{ width: `${pct}%`, transition: "width 1s linear" }}
           />
         </div>
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--fg-subtle)" }}>
+        <div className="modal-footer">
+          <span className="mono" style={{ fontSize: 11, color: "var(--fg-subtle)" }}>
             Auto-declines in {remaining}s
           </span>
-          <div style={{ display: "flex", gap: 8 }}>
+          <div className="modal-actions">
             <button
               type="button"
-              className="btn-ghost"
+              className="btn-ghost sm"
               onClick={() => onRespond(request.request_id, false, false)}
             >
-              <X size={14} />
+              <X size={13.5} />
               Decline
             </button>
             <button
               type="button"
-              className="btn-ghost"
+              className="btn-ghost sm"
               onClick={() => onRespond(request.request_id, true, false)}
             >
-              <Eye size={14} />
+              <Eye size={13.5} />
               View Only
             </button>
             {!request.requested_view_only && (
               <button
                 type="button"
-                className="btn-primary"
-                style={{ height: 36, padding: "0 14px", fontSize: 12.5 }}
+                className="btn-primary sm-btn"
                 onClick={() => onRespond(request.request_id, true, true)}
               >
-                <MonitorCheck size={14} />
+                <MonitorCheck size={13.5} />
                 Accept
               </button>
             )}

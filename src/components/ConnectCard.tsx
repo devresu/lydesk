@@ -1,4 +1,4 @@
-import { ArrowRight, Clock, Lock, Monitor, SlidersHorizontal, Trash2 } from "lucide-react";
+import { ArrowRight, Clock, Lock, Monitor, Radar, SlidersHorizontal, Terminal, Trash2 } from "lucide-react";
 import { FormEvent, useState } from "react";
 import type { DiscoveredPeer, RecentConnection, ViewerSession } from "../types";
 
@@ -76,6 +76,7 @@ export function ConnectCard({
 
       <form className="connect-form" onSubmit={handleSubmit}>
         <div className="address-wrap">
+          <Terminal size={14} className="address-lead-icon" />
           <input
             type="text"
             className="address-input"
@@ -155,8 +156,13 @@ export function ConnectCard({
           <span className="list-count">{nearbyPeers.length}</span>
         </div>
         {nearbyPeers.length === 0 ? (
-          <div className="empty-hint">
-            Same-Wi-Fi devices appear here automatically. Any 5-character code connects over encrypted P2P.
+          <div className="empty-state-box">
+            <span className="empty-state-icon">
+              <Radar size={14} />
+            </span>
+            <span>
+              Same-Wi-Fi devices appear here automatically. Any 5-character code connects over encrypted P2P.
+            </span>
           </div>
         ) : (
           <div className="peer-list">

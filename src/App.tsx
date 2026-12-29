@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { X } from "lucide-react";
+import { AlertCircle, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { ActiveHostBar } from "./components/ActiveHostBar";
 import { ConnectCard } from "./components/ConnectCard";
@@ -207,10 +207,15 @@ export default function App() {
 
   const handleToggleTheme = useCallback(async () => {
     const next = config.theme === "dark" ? "light" : "dark";
-    const updated = await invoke<PublicConfig>("save_settings", {
-      patch: { theme: next },
-    });
-    setConfig(updated);
+    setConfig((prev) => ({ ...prev, theme: next }));
+    try {
+      const updated = await invoke<PublicConfig>("save_settings", {
+        patch: { theme: next },
+      });
+      setConfig(updated);
+    } catch {
+      // Keep optimistic theme locally when IPC isn't available
+    }
   }, [config.theme]);
 
   const handleConnect = useCallback(
@@ -323,8 +328,11 @@ export default function App() {
         </div>
 
         {bannerError && (
-          <div className="banner">
-            <span>{bannerError}</span>
+          <div className="banner" role="alert">
+            <div className="banner-left">
+              <AlertCircle size={15} style={{ flexShrink: 0 }} />
+              <span>{bannerError}</span>
+            </div>
             <button
               type="button"
               className="icon-btn sm"
@@ -357,7 +365,10 @@ export default function App() {
       </main>
 
       <footer className="app-footer">
-        <span>E2EE · X25519 + ChaCha20-Poly1305</span>
+        <div className="footer-left">
+          <ShieldCheck size={12.5} />
+          <span>E2EE · X25519 + ChaCha20-Poly1305</span>
+        </div>
         <div className="footer-right">
           <button
             type="button"
@@ -371,15 +382,14 @@ export default function App() {
           {updateInfo?.update_available ? (
             <button
               type="button"
-              className="footer-mem-btn"
-              style={{ borderColor: "var(--fg)", color: "var(--fg)" }}
+              className="footer-mem-btn update-pill"
               onClick={() => setUpdateModalOpen(true)}
               title="Open update prompt"
             >
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>v2.0.1</span>
+            <span>v2.1.0</span>
           )}
         </div>
       </footer>

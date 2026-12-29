@@ -83,13 +83,16 @@ export function HostCard({
           <span className="card-eyebrow">This Desk</span>
           <p className="card-desc">Share this code to let someone connect</p>
         </div>
-        <span className="micro-badge">{badgeText}</span>
+        <span className={`micro-badge ${status?.p2p_status === "ready" || status?.relay_status === "online" ? "live" : ""}`}>
+          <span className={`status-dot ${status?.running && !status?.error ? "live" : ""}`} />
+          {badgeText}
+        </span>
       </div>
 
       <div className="code-stage">
         <button
           type="button"
-          className="code-digits"
+          className={`code-digits ${copiedCode ? "copied" : ""}`}
           onClick={handleCopyCode}
           title="Click to copy your 5-character code"
           disabled={!status?.running}
@@ -140,10 +143,13 @@ export function HostCard({
 
         <div className="endpoint-strip" title={endpointTitle}>
           <span className="endpoint-text">
-            <Wifi size={12} />
+            <Wifi size={12} style={{ flexShrink: 0 }} />
             {directEndpoint}
           </span>
-          <span className="endpoint-tag">{p2pTag}</span>
+          <span className="endpoint-tag">
+            <span className={`status-dot ${status?.p2p_status === "ready" ? "live" : ""}`} />
+            {p2pTag}
+          </span>
         </div>
       </div>
 
@@ -171,7 +177,9 @@ export function HostCard({
 
         <div className="setting-row compact">
           <div className="row-with-icon">
-            {config.has_passcode ? <Lock size={14} /> : <Shield size={14} />}
+            <span className="row-icon-box">
+              {config.has_passcode ? <Lock size={13.5} /> : <Shield size={13.5} />}
+            </span>
             <div>
               <strong>
                 {config.has_passcode ? "Passcode protection on" : "Code-only access"}

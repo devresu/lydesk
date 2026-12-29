@@ -816,7 +816,7 @@ export function ViewerSessionView({
           title="Hide screen (local or blank host monitor)"
         >
           {localHidden || session.privacy_curtain ? <Shield size={13.5} /> : <EyeOff size={13.5} />}
-          <span>Hide Screen</span>
+          <span className="dock-label">Hide Screen</span>
         </button>
 
         <button
@@ -832,7 +832,7 @@ export function ViewerSessionView({
           title={controlPaused ? "Resume mouse & keyboard control" : "Pause input control"}
         >
           {canSendInput ? <MousePointer2 size={13.5} /> : <Hand size={13.5} />}
-          <span>{!session.allow_control ? "View Only" : controlPaused ? "Paused" : "Control"}</span>
+          <span className="dock-label">{!session.allow_control ? "View Only" : controlPaused ? "Paused" : "Control"}</span>
         </button>
 
         <button
@@ -842,7 +842,7 @@ export function ViewerSessionView({
           title="Dual cursor options"
         >
           <MousePointer size={13.5} />
-          <span>{cursorMode === "both" ? "2 Cursors" : cursorMode === "host" ? "Host" : "You"}</span>
+          <span className="dock-label">{cursorMode === "both" ? "2 Cursors" : cursorMode === "host" ? "Host" : "You"}</span>
         </button>
 
         {session.monitors.length > 1 && (

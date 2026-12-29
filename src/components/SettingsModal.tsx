@@ -192,11 +192,17 @@ export function SettingsModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="settings-shell" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="settings-shell"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onClick={(e) => e.stopPropagation()}
+      >
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v2.0.1</span>
+            <span>v2.1.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -428,7 +434,10 @@ export function SettingsModal({
                     />
                   </div>
                   <small style={{ color: "var(--fg-subtle)", fontSize: 11 }}>
-                    Native Rust backend stays well under 15 MB. Total reflects {memory?.process_count ?? 1} processes including the embedded WebView2 UI.
+                    Native Rust backend stays well under 15 MB. Total reflects{" "}
+                    {memory?.process_count ?? 1}{" "}
+                    {(memory?.process_count ?? 1) === 1 ? "process" : "processes"} including the
+                    embedded WebView2 UI.
                   </small>
                 </div>
 
@@ -665,32 +674,44 @@ export function SettingsModal({
                       Refresh STUN
                     </button>
                   </div>
-                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
-                    <div>
-                      <span className="mem-k">LAN Discovery</span>
-                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                  <div className="reach-grid">
+                    <div className="reach-item">
+                      <div className="reach-item-top">
+                        <span className="mem-k">LAN Discovery</span>
+                        <span className={`status-dot ${hostStatus?.running ? "live" : ""}`} />
+                      </div>
+                      <span className="mem-v">
                         {hostStatus?.local_addrs?.[0] ?? "127.0.0.1"}:{hostStatus?.port ?? config.host_port}
                       </span>
                     </div>
-                    <div>
-                      <span className="mem-k">Global P2P (Iroh)</span>
-                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                    <div className="reach-item">
+                      <div className="reach-item-top">
+                        <span className="mem-k">Global P2P (Iroh)</span>
+                        <span className={`status-dot ${hostStatus?.p2p_status === "ready" ? "live" : ""}`} />
+                      </div>
+                      <span className="mem-v">
                         {hostStatus?.p2p_status === "ready"
-                          ? "Ready · UDP + 443 fallback"
+                          ? "Ready · UDP + 443"
                           : hostStatus?.p2p_status?.startsWith("error:")
                           ? "Error"
                           : "Starting…"}
                       </span>
                     </div>
-                    <div>
-                      <span className="mem-k">Code Directory</span>
-                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                    <div className="reach-item">
+                      <div className="reach-item-top">
+                        <span className="mem-k">Code Directory</span>
+                        <span className={`status-dot ${hostStatus?.dir_status?.includes("/") ? "live" : ""}`} />
+                      </div>
+                      <span className="mem-v">
                         {hostStatus?.dir_status ?? "Starting…"}
                       </span>
                     </div>
-                    <div>
-                      <span className="mem-k">Public STUN</span>
-                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                    <div className="reach-item">
+                      <div className="reach-item-top">
+                        <span className="mem-k">Public STUN</span>
+                        <span className={`status-dot ${(stunIpOverride !== undefined ? stunIpOverride : hostStatus?.stun_public_ip) ? "live" : ""}`} />
+                      </div>
+                      <span className="mem-v">
                         {(stunIpOverride !== undefined ? stunIpOverride : hostStatus?.stun_public_ip) ?? "Not detected"}
                       </span>
                     </div>

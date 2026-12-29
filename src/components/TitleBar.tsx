@@ -21,14 +21,18 @@ export function TitleBar({
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
-    const win = getCurrentWindow();
-    void win.isMaximized().then(setMaximized).catch(() => {});
-    const unlisten = win.onResized(() => {
+    try {
+      const win = getCurrentWindow();
       void win.isMaximized().then(setMaximized).catch(() => {});
-    });
-    return () => {
-      void unlisten.then((fn) => fn());
-    };
+      const unlisten = win.onResized(() => {
+        void win.isMaximized().then(setMaximized).catch(() => {});
+      });
+      return () => {
+        void unlisten.then((fn) => fn()).catch(() => {});
+      };
+    } catch {
+      return undefined;
+    }
   }, []);
 
   const isLive = Boolean(hostStatus?.running && !hostStatus?.error);

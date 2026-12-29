@@ -45,9 +45,9 @@ export function StartupVfx({ reducedMotion, onDone }: Props) {
             width="38"
             height="32"
             rx="7"
-            stroke="#A1A1AA"
+            stroke="var(--fg-muted)"
             strokeWidth="4.5"
-            fill="#141418"
+            fill="var(--surface-2)"
           />
           <rect
             className="vfx-frame-front"
@@ -56,9 +56,9 @@ export function StartupVfx({ reducedMotion, onDone }: Props) {
             width="38"
             height="32"
             rx="7"
-            stroke="#FAFAFA"
+            stroke="var(--fg)"
             strokeWidth="4.5"
-            fill="#09090B"
+            fill="var(--bg)"
           />
           <rect
             className="vfx-node"
@@ -67,14 +67,14 @@ export function StartupVfx({ reducedMotion, onDone }: Props) {
             width="20"
             height="5"
             rx="2.5"
-            fill="#FAFAFA"
+            fill="var(--fg)"
           />
           <circle
             className="vfx-node"
             cx="55"
             cy="27"
             r="3.6"
-            fill="#FAFAFA"
+            fill="var(--fg)"
           />
         </svg>
         <div className="vfx-wordmark">LyDesk</div>

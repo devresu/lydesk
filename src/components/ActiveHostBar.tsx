@@ -38,7 +38,7 @@ export function ActiveHostBar({
         <span>
           <strong>{session.client_name}</strong> connected
         </span>
-        <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>
+        <span className="host-bar-meta">
           {mins}:{secs} · {session.backend} · Ctrl+Alt+Shift+Q
         </span>
       </div>
