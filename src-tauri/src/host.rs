@@ -689,6 +689,16 @@ impl HostRuntime {
             }
 
             let (mut reader, mut writer) = stream.into_split();
+            let (in_tx, mut in_rx) = mpsc::channel::<Result<RelayMessage, std::io::Error>>(16);
+            let ctrl_reader_task = tokio::spawn(async move {
+                loop {
+                    let res = read_ctrl(&mut reader).await;
+                    let is_err = res.is_err();
+                    if in_tx.send(res).await.is_err() || is_err {
+                        break;
+                    }
+                }
+            });
             let mut hb = tokio::time::interval(Duration::from_secs(20));
             hb.tick().await;
 
@@ -720,9 +730,9 @@ impl HostRuntime {
                             break;
                         }
                     }
-                    in_msg = read_ctrl(&mut reader) => {
-                        match in_msg {
-                            Ok(RelayMessage::HostBridgeRequest { bridge_id, viewer_public_addr }) => {
+                    maybe_msg = in_rx.recv() => {
+                        match maybe_msg {
+                            Some(Ok(RelayMessage::HostBridgeRequest { bridge_id, viewer_public_addr })) => {
                                 let me = self.clone();
                                 let t_addr = target.clone();
                                 let tok = token.clone();
@@ -730,12 +740,14 @@ impl HostRuntime {
                                     me.attach_relay_bridge(t_addr, bridge_id, tok, viewer_public_addr).await;
                                 });
                             }
-                            Ok(RelayMessage::HostHeartbeatAck { ok: true }) | Ok(RelayMessage::Pong) => {}
+                            Some(Ok(RelayMessage::HostHeartbeatAck { ok: true }))
+                            | Some(Ok(RelayMessage::Pong)) => {}
                             _ => break,
                         }
                     }
                 }
             }
+            ctrl_reader_task.abort();
         }
     }
 
@@ -1397,14 +1409,36 @@ impl HostRuntime {
             HashMap::new();
         let mut elevated_notified = false;
 
+        // Dedicated reader task so timeout/disconnect checks never cancel `reader.recv()` mid-packet
+        let (in_tx, mut in_rx) = mpsc::channel::<Result<Message, String>>(64);
+        let rd_stop = disconnect.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                if rd_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.recv().await {
+                    Ok(m) => {
+                        if in_tx.send(Ok(m)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = in_tx.send(Err(e.to_string())).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         loop {
             if disconnect.load(Ordering::Relaxed) {
                 break;
             }
-            let recv_res = tokio::time::timeout(Duration::from_secs(15), reader.recv()).await;
+            let recv_res = tokio::time::timeout(Duration::from_secs(15), in_rx.recv()).await;
             let msg = match recv_res {
-                Ok(Ok(m)) => m,
-                Ok(Err(_)) => break,
+                Ok(Some(Ok(m))) => m,
+                Ok(Some(Err(_))) | Ok(None) => break,
                 Err(_) => continue,
             };
 
@@ -1650,6 +1684,7 @@ impl HostRuntime {
         disconnect.store(true, Ordering::SeqCst);
         clip_task.abort();
         writer_task.abort();
+        reader_task.abort();
         for (_, (path, f, ..)) in incoming_files.drain() {
             drop(f);
             let _ = tokio::fs::remove_file(&path).await;

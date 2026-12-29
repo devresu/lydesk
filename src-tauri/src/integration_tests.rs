@@ -227,3 +227,83 @@ async fn lan_discovery_and_e2ee_tcp_session() {
     assert_eq!(cs.reader.recv().await.unwrap(), Message::Pong { ts_us: 777 });
     host_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn large_encrypted_frames_survive_aggressive_select_ticks() {
+    use lydesk_core::protocol::EncodedFrame;
+
+    let code = generate_code();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    const COUNT: u32 = 40;
+    const FRAME_BYTES: usize = 200 * 1024;
+
+    let h_code = code.clone();
+    let host_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut hs = host_handshake(stream, &h_code, None, None).await.unwrap();
+        for i in 0..COUNT {
+            let payload = vec![(i & 0xff) as u8; FRAME_BYTES];
+            let frame = Message::VideoFrame(EncodedFrame {
+                frame_id: i,
+                width: 1600,
+                height: 900,
+                src_width: 1600,
+                src_height: 900,
+                is_keyframe: i == 0,
+                capture_us: 500,
+                encode_us: 500,
+                payload: FramePayload::FullJpeg(payload),
+            });
+            hs.writer.send(&frame).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let hello = ClientHello {
+        client_name: "StressViewer".into(),
+        view_only: false,
+    };
+    let cs = client_handshake(stream, &code, None, &hello).await.unwrap();
+    let mut reader = cs.reader;
+
+    // Dedicated reader task (cancel-safe mpsc handoff — matches viewer.rs fix!)
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        loop {
+            match reader.recv().await {
+                Ok(m) => {
+                    if in_tx.send(Ok(m)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = in_tx.send(Err(e.to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut tick = tokio::time::interval(Duration::from_millis(1));
+    let mut received = 0u32;
+    while received < COUNT {
+        tokio::select! {
+            _ = tick.tick() => {}
+            item = in_rx.recv() => {
+                match item.expect("stream ended early").expect("framing/decrypt error") {
+                    Message::VideoFrame(f) => {
+                        assert_eq!(f.frame_id, received);
+                        received += 1;
+                    }
+                    other => panic!("unexpected message: {:?}", other),
+                }
+            }
+        }
+    }
+    assert_eq!(received, COUNT);
+    host_task.await.unwrap();
+}

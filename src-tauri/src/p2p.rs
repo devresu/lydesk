@@ -72,7 +72,6 @@ pub async fn accept_p2p_bi(conn: &Connection) -> Result<P2pBiStream, String> {
         .await
         .map_err(|_| "Timed out waiting for P2P stream".to_string())?
         .map_err(|e| format!("Failed accepting P2P stream: {e}"))?;
-    use tokio::io::AsyncReadExt;
     let mut b = [0u8; 1];
     tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut b))
         .await

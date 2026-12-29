@@ -453,6 +453,28 @@ impl ViewerRuntime {
             let mut last_res = (0u16, 0u16, 0u16, 0u16);
             let mut dropped_frames = 0u64;
 
+            // Dedicated reader task so stats_interval ticks NEVER cancel `reader.recv()` mid-packet!
+            let (in_tx, mut in_rx) = mpsc::channel::<Result<Message, String>>(32);
+            let rd_stop = disconnect.clone();
+            let reader_task = tokio::spawn(async move {
+                loop {
+                    if rd_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match reader.recv().await {
+                        Ok(m) => {
+                            if in_tx.send(Ok(m)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = in_tx.send(Err(e.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
             loop {
                 if disconnect.load(Ordering::Relaxed) {
                     break;
@@ -490,14 +512,18 @@ impl ViewerRuntime {
                         stats_tick = Instant::now();
                         continue;
                     }
-                    recv = reader.recv() => {
+                    recv = in_rx.recv() => {
                         match recv {
-                            Ok(m) => {
+                            Some(Ok(m)) => {
                                 last_msg_at = Instant::now();
                                 m
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 end_reason = Some(format!("Disconnected: {e}"));
+                                break;
+                            }
+                            None => {
+                                end_reason = Some("Disconnected: host closed connection".into());
                                 break;
                             }
                         }
@@ -617,6 +643,7 @@ impl ViewerRuntime {
             }
             ui_task.abort();
             writer_task.abort();
+            reader_task.abort();
             ping_task.abort();
             clip_task.abort();
             me.local_stream.set_input_sink(None).await;

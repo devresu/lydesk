@@ -607,6 +607,16 @@ async fn handle_connection(
             .await?;
 
             let (mut reader, mut writer) = stream.into_split();
+            let (in_tx, mut in_rx) = mpsc::channel::<Result<RelayMessage, std::io::Error>>(16);
+            let ctrl_reader_task = tokio::spawn(async move {
+                loop {
+                    let res = read_ctrl(&mut reader).await;
+                    let is_err = res.is_err();
+                    if in_tx.send(res).await.is_err() || is_err {
+                        break;
+                    }
+                }
+            });
             loop {
                 tokio::select! {
                     maybe_out = rx.recv() => {
@@ -619,9 +629,9 @@ async fn handle_connection(
                             None => break,
                         }
                     }
-                    in_res = tokio::time::timeout(Duration::from_secs(75), read_ctrl(&mut reader)) => {
+                    in_res = tokio::time::timeout(Duration::from_secs(75), in_rx.recv()) => {
                         match in_res {
-                            Ok(Ok(RelayMessage::HostHeartbeat { code: hc, token: ht })) => {
+                            Ok(Some(Ok(RelayMessage::HostHeartbeat { code: hc, token: ht }))) => {
                                 if normalize_code(&hc) == norm
                                     && ht.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1
                                 {
@@ -637,14 +647,14 @@ async fn handle_connection(
                                     break;
                                 }
                             }
-                            Ok(Ok(RelayMessage::HostUnregister { code: uc, token: ut })) => {
+                            Ok(Some(Ok(RelayMessage::HostUnregister { code: uc, token: ut }))) => {
                                 if normalize_code(&uc) == norm
                                     && ut.as_bytes().ct_eq(token.as_bytes()).unwrap_u8() == 1
                                 {
                                     break;
                                 }
                             }
-                            Ok(Ok(RelayMessage::Ping)) => {
+                            Ok(Some(Ok(RelayMessage::Ping))) => {
                                 if write_ctrl(&mut writer, &RelayMessage::Pong).await.is_err() {
                                     break;
                                 }
@@ -654,6 +664,7 @@ async fn handle_connection(
                     }
                 }
             }
+            ctrl_reader_task.abort();
 
             let mut st = app.state.lock().await;
             if st

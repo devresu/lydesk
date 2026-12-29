@@ -379,7 +379,7 @@ export default function App() {
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>v2.0.0</span>
+            <span>v2.0.1</span>
           )}
         </div>
       </footer>
