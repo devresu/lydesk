@@ -23,14 +23,18 @@ pub enum UiStreamEvent {
         frame_id: u32,
         decode_us: u32,
     },
+    RequestKeyframe,
 }
 
-/// Low-RAM 1-slot video mailbox + tiny prioritized control queue.
-/// Superseding stale video frames prevents multi-frame queue bloat AND slashes latency.
+const MAX_LOCAL_FRAMES: usize = 24;
+
+/// Ordered FIFO frame queue + prioritized control queue.
+/// Never silently overwrites intermediate delta `Tiles` frames (which caused stale/black blocks).
+/// Keyframes safely drop older queued frames; rare overflows request a fresh keyframe from the host.
 #[derive(Default)]
 struct OutboundMailbox {
     controls: VecDeque<Vec<u8>>,
-    latest_frame: Option<Vec<u8>>,
+    frames: VecDeque<Vec<u8>>,
     latest_cursor: Option<Vec<u8>>,
 }
 
@@ -49,7 +53,7 @@ impl MailboxHandle {
 
     async fn push_control(&self, bytes: Vec<u8>) {
         let mut q = self.queue.lock().await;
-        if q.controls.len() >= 8 {
+        if q.controls.len() >= 16 {
             q.controls.pop_front();
         }
         q.controls.push_back(bytes);
@@ -57,11 +61,21 @@ impl MailboxHandle {
         self.notify.notify_one();
     }
 
-    async fn set_frame(&self, bytes: Vec<u8>) {
+    async fn push_frame(&self, bytes: Vec<u8>, is_key: bool) -> Result<(), String> {
         let mut q = self.queue.lock().await;
-        q.latest_frame = Some(bytes);
+        if is_key {
+            q.frames.clear();
+            q.frames.push_back(bytes);
+        } else if q.frames.len() >= MAX_LOCAL_FRAMES {
+            q.frames.clear();
+            drop(q);
+            return Err("Local stream queue overflow — requesting keyframe".into());
+        } else {
+            q.frames.push_back(bytes);
+        }
         drop(q);
         self.notify.notify_one();
+        Ok(())
     }
 
     async fn set_cursor(&self, bytes: Vec<u8>) {
@@ -76,11 +90,10 @@ impl MailboxHandle {
             let notified = self.notify.notified();
             {
                 let mut q = self.queue.lock().await;
-                // Prioritize video frames ahead of position-only cursor updates so mouse spam never starves FPS!
                 if let Some(ctrl) = q.controls.pop_front() {
                     return ctrl;
                 }
-                if let Some(frame) = q.latest_frame.take() {
+                if let Some(frame) = q.frames.pop_front() {
                     return frame;
                 }
                 if let Some(cur) = q.latest_cursor.take() {
@@ -233,6 +246,7 @@ impl LocalStreamServer {
         let Some(mb) = mb else {
             return Ok(());
         };
+        let is_key = frame.is_keyframe;
         let packet = match frame.payload {
             FramePayload::FullJpeg(jpeg) => {
                 let mut buf = Vec::with_capacity(13 + jpeg.len());
@@ -246,7 +260,7 @@ impl LocalStreamServer {
                 buf
             }
             FramePayload::Tiles(tiles) => {
-                let mut buf = Vec::with_capacity(17 + tiles.len() * 64);
+                let mut buf = Vec::with_capacity(18 + tiles.len() * 64);
                 buf.push(0x02);
                 buf.extend_from_slice(&frame.frame_id.to_le_bytes());
                 buf.extend_from_slice(&frame.width.to_le_bytes());
@@ -254,6 +268,7 @@ impl LocalStreamServer {
                 buf.extend_from_slice(&frame.src_width.to_le_bytes());
                 buf.extend_from_slice(&frame.src_height.to_le_bytes());
                 buf.extend_from_slice(&(tiles.len() as u32).to_le_bytes());
+                buf.push(u8::from(is_key)); // offset 17: flags (bit 0 = full keyframe)
                 for t in tiles {
                     buf.extend_from_slice(&t.x.to_le_bytes());
                     buf.extend_from_slice(&t.y.to_le_bytes());
@@ -290,7 +305,7 @@ impl LocalStreamServer {
                 buf
             }
         };
-        mb.set_frame(packet).await;
+        mb.push_frame(packet, is_key).await?;
         Ok(())
     }
 }
@@ -326,6 +341,7 @@ fn parse_ui_binary(buf: &[u8]) -> Option<UiStreamEvent> {
             frame_id: u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]),
             decode_us: u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
         }),
+        0x16 => Some(UiStreamEvent::RequestKeyframe),
         _ => None,
     }
 }

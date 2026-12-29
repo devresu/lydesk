@@ -326,6 +326,9 @@ impl ViewerRuntime {
                             Some(UiStreamEvent::FrameAck { decode_us, .. }) => {
                                 ui_decode_us.store(decode_us, Ordering::Relaxed);
                             }
+                            Some(UiStreamEvent::RequestKeyframe) => {
+                                let _ = ui_out.try_send(Message::RequestKeyframe);
+                            }
                             None => break,
                         }
                     }
@@ -552,6 +555,7 @@ impl ViewerRuntime {
                         let fid = frame.frame_id;
                         if me.local_stream.send_frame(frame).await.is_err() {
                             dropped_frames += 1;
+                            let _ = out_tx.try_send(Message::RequestKeyframe);
                         }
                         // Send a single authoritative ACK after local bridge accepts the frame
                         let dec_us = last_decode_us.load(Ordering::Relaxed);

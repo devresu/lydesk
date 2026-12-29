@@ -5,8 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const MAX_RELAY_CTRL_BYTES: usize = 16 * 1024;
-/// 2 MB TCP socket buffers sustain high-FPS streaming across high-RTT WAN links (BDP).
-pub const RELAY_TCP_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// 4 MB TCP socket buffers sustain uncapped high-FPS streaming across high-RTT WAN links (BDP).
+pub const RELAY_TCP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_RELAY_HEALTH_PORT: u16 = 47923;
 
 /// Tunes a TCP stream for low-latency, high-throughput 60 FPS remote desktop streaming.

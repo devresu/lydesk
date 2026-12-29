@@ -44,15 +44,10 @@ export class StreamClient {
   private lastShapeKey = "";
   private closed = false;
   private decodingBusy = false;
-  private pendingFullJpeg: {
-    frameId: number;
-    width: number;
-    height: number;
-    bytes: Uint8Array;
-  } | null = null;
-  private pendingTileBatch: ArrayBuffer | null = null;
+  private pendingQueue: Array<{ isKey: boolean; tag: number; buf: ArrayBuffer }> = [];
   private frameWidth = 0;
   private frameHeight = 0;
+  private static readonly MAX_PENDING_FRAMES = 24;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -61,9 +56,10 @@ export class StreamClient {
     onCursorMove: (move: RemoteCursorMove) => void
   ) {
     this.canvas = canvas;
+    // Standard hardware-accelerated 2D canvas (avoids Chromium/WebView2 D3D11 desynchronized
+    // compositor black-box tearing on Intel integrated GPUs!).
     const ctx = canvas.getContext("2d", {
       alpha: false,
-      desynchronized: true,
       willReadFrequently: false,
     });
     if (!ctx) {
@@ -99,8 +95,7 @@ export class StreamClient {
 
   close(): void {
     this.closed = true;
-    this.pendingFullJpeg = null;
-    this.pendingTileBatch = null;
+    this.pendingQueue = [];
     if (this.ws) {
       try {
         this.ws.close();
@@ -134,25 +129,30 @@ export class StreamClient {
     }
 
     if (tag === 0x01 && buffer.byteLength > 13) {
+      if (this.decodingBusy) {
+        // Full JPEG keyframe safely replaces any older queued frames ahead of it!
+        this.pendingQueue = [{ isKey: true, tag: 0x01, buf: buffer }];
+        return;
+      }
       const frameId = view.getUint32(1, true);
       const width = view.getUint16(5, true);
       const height = view.getUint16(7, true);
-      const jpegBytes = new Uint8Array(buffer, 13);
-      if (this.decodingBusy) {
-        // Latest-wins: drop stale pending tile/JPEG frame so latency never builds up
-        this.pendingTileBatch = null;
-        this.pendingFullJpeg = { frameId, width, height, bytes: jpegBytes.slice() };
-        return;
-      }
-      void this.decodeAndDrawFullJpeg(frameId, width, height, jpegBytes);
+      void this.decodeAndDrawFullJpeg(frameId, width, height, new Uint8Array(buffer, 13));
       return;
     }
 
-    if (tag === 0x02 && buffer.byteLength >= 17) {
+    if (tag === 0x02 && buffer.byteLength >= 18) {
+      const isKey = (view.getUint8(17) & 1) !== 0;
       if (this.decodingBusy) {
-        // Only hold the newest tile batch while Chromium finishes decoding current frame
-        this.pendingFullJpeg = null;
-        this.pendingTileBatch = buffer;
+        if (isKey) {
+          this.pendingQueue = [{ isKey: true, tag: 0x02, buf: buffer }];
+        } else if (this.pendingQueue.length >= StreamClient.MAX_PENDING_FRAMES) {
+          // Never drop a middle delta silently — flush and request a healing keyframe!
+          this.pendingQueue = [];
+          this.sendRequestKeyframe();
+        } else {
+          this.pendingQueue.push({ isKey: false, tag: 0x02, buf: buffer });
+        }
         return;
       }
       this.decodeAndDrawTiles(buffer);
@@ -232,7 +232,7 @@ export class StreamClient {
     const count = view.getUint32(13, true);
     this.ensureSize(width, height);
     const t0 = performance.now();
-    let off = 17;
+    let off = 18; // offset 17 is flags byte (bit 0 = full keyframe)
     const u8 = new Uint8Array(buffer);
 
     const solids: Array<[number, number, number, number, number, number, number]> = [];
@@ -363,15 +363,16 @@ export class StreamClient {
   }
 
   private flushPending(): void {
-    if (this.closed) return;
-    if (this.pendingFullJpeg) {
-      const next = this.pendingFullJpeg;
-      this.pendingFullJpeg = null;
-      void this.decodeAndDrawFullJpeg(next.frameId, next.width, next.height, next.bytes);
-    } else if (this.pendingTileBatch) {
-      const nextBuf = this.pendingTileBatch;
-      this.pendingTileBatch = null;
-      this.decodeAndDrawTiles(nextBuf);
+    if (this.closed || this.pendingQueue.length === 0) return;
+    const next = this.pendingQueue.shift()!;
+    if (next.tag === 0x01) {
+      const v = new DataView(next.buf);
+      const frameId = v.getUint32(1, true);
+      const width = v.getUint16(5, true);
+      const height = v.getUint16(7, true);
+      void this.decodeAndDrawFullJpeg(frameId, width, height, new Uint8Array(next.buf, 13));
+    } else if (next.tag === 0x02) {
+      this.decodeAndDrawTiles(next.buf);
     }
   }
 
@@ -379,6 +380,12 @@ export class StreamClient {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(buf);
     }
+  }
+
+  sendRequestKeyframe(): void {
+    const buf = new ArrayBuffer(1);
+    new Uint8Array(buf)[0] = 0x16;
+    this.sendRaw(buf);
   }
 
   sendFrameAck(frameId: number, decodeUs: number): void {

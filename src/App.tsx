@@ -41,7 +41,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   reduced_motion: false,
   default_preset: "low_latency",
   default_fps: 120,
-  resolution_cap: 1600,
+  resolution_cap: 0,
   capture_mode: "auto",
   low_ram_mode: false,
   adaptive_quality: true,
@@ -275,7 +275,7 @@ export default function App() {
 
   const activeSession = hostStatus?.active_session ?? null;
   const memLabel = memory
-    ? `RAM ${memory.total_private_mb.toFixed(0)} / ${memory.budget_mb.toFixed(0)} MB`
+    ? `RAM ${memory.total_private_mb.toFixed(0)} MB`
     : "RAM —";
 
   return (
@@ -389,7 +389,7 @@ export default function App() {
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>v2.1.0</span>
+            <span>v2.2.0</span>
           )}
         </div>
       </footer>

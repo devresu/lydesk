@@ -17,9 +17,9 @@ pub type P2pBiStream = Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStre
 pub async fn bind_p2p_endpoint() -> Result<Endpoint, String> {
     let mut cfg_builder = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
-        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(8 * 1024 * 1024))
-        .send_window(8 * 1024 * 1024);
+        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .send_window(32 * 1024 * 1024);
 
     if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(25)) {
         cfg_builder = cfg_builder.max_idle_timeout(Some(idle));

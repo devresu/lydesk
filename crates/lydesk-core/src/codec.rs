@@ -205,11 +205,13 @@ impl FrameEncoder {
         // Decide whether full-frame parallel AVX2 BGRA strips or sparse dirty tiles are faster.
         let dirty_ratio = dirty_tiles.len() as f32 / total_tiles.max(1) as f32;
         let strip_thresh = if self.preset == QualityPreset::LowLatency {
-            0.30
+            0.22
         } else {
-            0.45
+            0.28
         };
-        let is_full_strip_frame = dirty_ratio > strip_thresh && sample_is_photographic(current, dw, dh);
+        let is_full_strip_frame =
+            dirty_ratio > strip_thresh && sample_is_photographic(current, dw, dh);
+        let emits_full_frame = is_keyframe || is_full_strip_frame;
         let payload = if is_full_strip_frame {
             if dw < 480 || dh < 256 {
                 // Tiny frames (e.g. unit tests) stay a single fast FullJpeg packet
@@ -265,20 +267,16 @@ impl FrameEncoder {
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         // Steer adaptive JPEG quality to stay inside the target FPS encode budget.
+        // Higher quality floor (58) keeps text and motion crisp without low-RAM sacrifices.
         if self.adaptive {
             let target_q = self.preset.jpeg_quality();
-            let high_thresh = (self.target_budget_us as u64 * 68 / 100) as u32;
-            let low_thresh = (self.target_budget_us as u64 * 35 / 100) as u32;
-            if encode_us > high_thresh && self.last_jpeg_quality > 44 {
-                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(4).max(44);
+            let high_thresh = (self.target_budget_us as u64 * 72 / 100) as u32;
+            let low_thresh = (self.target_budget_us as u64 * 38 / 100) as u32;
+            if encode_us > high_thresh && self.last_jpeg_quality > 58 {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(3).max(58);
             } else if encode_us < low_thresh && self.last_jpeg_quality < target_q {
-                self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(2).min(target_q);
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(3).min(target_q);
             }
-        }
-
-        // Release unused downscale scratch if streaming native resolution
-        if dw == sw && dh == sh && !self.scaled_bgra.is_empty() {
-            self.scaled_bgra = Vec::new();
         }
 
         Ok(Some(EncodedFrame {
@@ -287,7 +285,7 @@ impl FrameEncoder {
             height: dh as u16,
             src_width: src_w,
             src_height: src_h,
-            is_keyframe,
+            is_keyframe: emits_full_frame,
             capture_us,
             encode_us,
             payload,

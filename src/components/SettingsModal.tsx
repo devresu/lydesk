@@ -187,8 +187,8 @@ export function SettingsModal({
   const rustPrivate = memory?.rust_private_mb ?? 0;
   const totalPrivate = memory?.total_private_mb ?? 0;
   const totalWs = memory?.total_ws_mb ?? 0;
-  const budget = memory?.budget_mb ?? 120;
-  const memPct = Math.min(100, Math.round((totalPrivate / budget) * 100));
+  const memScale = Math.max(512, totalPrivate);
+  const memPct = Math.min(100, Math.round((totalPrivate / memScale) * 100));
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -202,7 +202,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v2.1.0</span>
+            <span>v2.2.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -238,7 +238,7 @@ export function SettingsModal({
               <h3>{tabs.find((t) => t.id === tab)?.label}</h3>
               <p>
                 {tab === "general" && "Identity, default stream style, and theme."}
-                {tab === "performance" && "Frame pacing, encoder tuning, and the 120 MB memory target."}
+                {tab === "performance" && "Frame pacing, encoder tuning, and live memory usage."}
                 {tab === "security" && "Access prompts, permissions, and optional passcode."}
                 {tab === "network" && "LAN discovery, direct endpoint, UPnP, and optional relay."}
               </p>
@@ -415,9 +415,7 @@ export function SettingsModal({
                     </div>
                     <div>
                       <span className="mem-k">Private Total</span>
-                      <span className="mem-v">
-                        {totalPrivate.toFixed(1)} / {budget.toFixed(0)} MB
-                      </span>
+                      <span className="mem-v">{totalPrivate.toFixed(1)} MB</span>
                     </div>
                     <div>
                       <span className="mem-k">Working Set</span>
@@ -443,8 +441,8 @@ export function SettingsModal({
 
                 <div className="setting-row">
                   <div>
-                    <strong>Low-RAM mode (≤120 MB target)</strong>
-                    <small>Single-slot frame mailbox, frees buffers when idle, trims working set</small>
+                    <strong>Optional low-RAM mode</strong>
+                    <small>Off by default for maximum speed &amp; larger high-FPS frame buffers</small>
                   </div>
                   <button
                     type="button"

@@ -40,6 +40,7 @@ mod win_impl {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_MOVE_RECT,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
@@ -318,11 +319,12 @@ mod win_impl {
                     bgra_out.resize(total, 255);
                 }
 
-                // GPU partial region copy: when only a few dirty rects changed, avoid copying
-                // the entire 5.76 MB texture across PCIe/RAM!
+                // GPU partial region copy: ONLY when dirty_rects exist, no move_rects occurred,
+                // rect count is small, and buffer is already seeded. Otherwise full CopyResource
+                // guarantees zero missing/black regions on scrolled or moved windows!
                 let used_partial_gpu = if !force_full_copy && !buffer_fresh {
                     if let Some(ref rects) = dirty_rects {
-                        if !rects.is_empty() && rects.len() <= 16 {
+                        if !rects.is_empty() && rects.len() <= 20 {
                             for r in rects {
                                 let bx = D3D11_BOX {
                                     left: r.x.min(self.width),
@@ -367,8 +369,9 @@ mod win_impl {
                 let src_base = mapped.pData as *const u8;
                 let pitch = mapped.RowPitch as usize;
 
-                // Copy ONLY hardware dirty rectangles into bgra_out when buffer is already seeded!
-                if used_partial_gpu || (!force_full_copy && !buffer_fresh) {
+                // Copy ONLY hardware dirty rectangles when we actually did a partial GPU copy
+                // (with zero move rects and an already-seeded bgra_out).
+                if used_partial_gpu {
                     if let Some(ref rects) = dirty_rects {
                         for r in rects {
                             let x_off = (r.x as usize) * 4;
@@ -412,6 +415,18 @@ mod win_impl {
         if rect_buf.len() < buf_need {
             rect_buf.resize(buf_need, 0);
         }
+        // Check MoveRects FIRST: if any desktop region moved or scrolled, return None so
+        // capture() performs a full CopyResource (eliminates black/stale moved-window streaks!).
+        let mut move_needed = 0u32;
+        let move_res = dupl.GetFrameMoveRects(
+            rect_buf.len() as u32,
+            rect_buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+            &mut move_needed,
+        );
+        if move_res.is_err() || move_needed > 0 {
+            return None;
+        }
+
         let mut needed = 0u32;
         let ok = dupl
             .GetFrameDirtyRects(
@@ -598,9 +613,18 @@ mod win_impl {
             }
         }
 
+        #[cfg(test)]
         pub fn capture_frame(
             &mut self,
             timeout_ms: u32,
+        ) -> Result<Option<CapturedFrameRef<'_>>, String> {
+            self.capture_frame_ex(timeout_ms, false)
+        }
+
+        pub fn capture_frame_ex(
+            &mut self,
+            timeout_ms: u32,
+            force_full: bool,
         ) -> Result<Option<CapturedFrameRef<'_>>, String> {
             // Try DXGI first unless user forced GDI.
             if !self.force_gdi && self.dxgi.is_none() {
@@ -618,7 +642,7 @@ mod win_impl {
             }
 
             if let Some(ref mut dxgi) = self.dxgi {
-                let need_full = self.need_first_frame;
+                let need_full = self.need_first_frame || force_full;
                 match dxgi.capture(timeout_ms, &mut self.bgra_buf, need_full) {
                     Ok(Some((dirty, capture_us))) => {
                         let dirty_rects = if need_full {

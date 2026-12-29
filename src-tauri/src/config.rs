@@ -56,7 +56,7 @@ fn default_fps() -> u8 {
     120
 }
 fn default_res_cap() -> u16 {
-    1600
+    0
 }
 fn default_capture_mode() -> String {
     "auto".to_string()

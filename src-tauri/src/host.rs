@@ -1045,8 +1045,9 @@ impl HostRuntime {
             allow_clipboard: cfg_snapshot.default_allow_clipboard,
             allow_files: cfg_snapshot.default_allow_files,
         }));
-        let (out_tx, mut out_rx) = mpsc::channel::<Message>(16);
-        let latest_frame: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+        let frame_queue: Arc<Mutex<VecDeque<Message>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(24)));
         let latest_cursor: Arc<Mutex<Option<Message>>> = Arc::new(Mutex::new(None));
         let frame_notify = Arc::new(Notify::new());
         let curtain_slot: Arc<Mutex<Option<PrivacyCurtain>>> = Arc::new(Mutex::new(None));
@@ -1106,7 +1107,7 @@ impl HostRuntime {
         let cap_kf = force_keyframe.clone();
         let cap_inflight = in_flight.clone();
         let cap_rtt_us = rtt_us.clone();
-        let cap_latest = latest_frame.clone();
+        let cap_queue = frame_queue.clone();
         let cap_cursor = latest_cursor.clone();
         let cap_notify = frame_notify.clone();
         let cap_out_tx = out_tx.clone();
@@ -1215,11 +1216,11 @@ impl HostRuntime {
                         }
                     }
 
-                    // RTT-adaptive BDP credit window (3..=12 unacked frames):
-                    // Keeps cross-country high-RTT links running at full target FPS instead of stalling at 37 FPS.
+                    // RTT-adaptive BDP credit window (4..=24 unacked frames):
+                    // Unrestricted buffers saturate cross-country high-RTT and 144/240 Hz links smoothly.
                     let rtt_secs =
                         (cap_rtt_us.load(Ordering::Relaxed).max(2_000) as f32) / 1_000_000.0;
-                    let max_inflight = ((eff_fps * rtt_secs * 1.4).ceil() as u32).clamp(3, 12);
+                    let max_inflight = ((eff_fps * rtt_secs * 1.6).ceil() as u32).clamp(4, 24);
                     let inflight_now = cap_inflight.load(Ordering::Acquire);
                     if inflight_now >= max_inflight {
                         let stalled = cap_last_ack
@@ -1231,6 +1232,7 @@ impl HostRuntime {
                             continue;
                         }
                         cap_inflight.store(0, Ordering::Release);
+                        cap_kf.store(true, Ordering::SeqCst);
                     }
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
@@ -1244,7 +1246,7 @@ impl HostRuntime {
                     };
                     let force = cap_kf.swap(false, Ordering::SeqCst);
 
-                    match capturer.capture_frame(wait_ms) {
+                    match capturer.capture_frame_ex(wait_ms, force) {
                         Ok(Some(captured)) => {
                             let enc_res = encoder.encode_bgra(
                                 captured.bgra,
@@ -1255,12 +1257,31 @@ impl HostRuntime {
                                 captured.capture_us,
                             );
                             if let Ok(Some(encoded)) = enc_res {
-                                // Single-slot latest-frame mailbox (zero queue bloat, lowest latency!)
+                                // Ordered FIFO delta queue (never silently overwrites a delta tile!):
+                                // - Full/keyframe safely clears older queued frames for instant catch-up.
+                                // - Rare overflow past 24 drops queue and immediately forces a healing keyframe.
+                                const MAX_FRAME_QUEUE: usize = 24;
+                                let is_key = encoded.is_keyframe;
                                 {
-                                    let mut slot = cap_latest.blocking_lock();
-                                    let replaced = slot.is_some();
-                                    *slot = Some(Message::VideoFrame(encoded));
-                                    if !replaced {
+                                    let mut q = cap_queue.blocking_lock();
+                                    if is_key {
+                                        let dropped = q.len() as u32;
+                                        q.clear();
+                                        if dropped > 0 {
+                                            let _ = cap_inflight.try_update(
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                                |v| Some(v.saturating_sub(dropped)),
+                                            );
+                                        }
+                                        q.push_back(Message::VideoFrame(encoded));
+                                        cap_inflight.fetch_add(1, Ordering::AcqRel);
+                                    } else if q.len() >= MAX_FRAME_QUEUE {
+                                        q.clear();
+                                        cap_inflight.store(0, Ordering::Release);
+                                        cap_kf.store(true, Ordering::SeqCst);
+                                    } else {
+                                        q.push_back(Message::VideoFrame(encoded));
                                         cap_inflight.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
@@ -1294,10 +1315,10 @@ impl HostRuntime {
             })
             .ok();
 
-        // Fair writer task: alternates control, video frame, and coalesced cursor so mouse
-        // movement can NEVER starve video frames down to low FPS!
+        // Fair writer task: alternates control, ordered video frame queue, and coalesced cursor
+        // so mouse movement never starves video AND delta frames are never silently lost!
         let wr_stop = disconnect.clone();
-        let wr_latest = latest_frame.clone();
+        let wr_queue = frame_queue.clone();
         let wr_cursor = latest_cursor.clone();
         let wr_notify = frame_notify.clone();
         let wr_sent_at = frame_sent_at.clone();
@@ -1318,8 +1339,8 @@ impl HostRuntime {
                     sent_any = true;
                 }
 
-                // 2) Latest video frame (guaranteed turn even under heavy cursor/control activity!)
-                let pending_frame = wr_latest.lock().await.take();
+                // 2) Next ordered video frame (FIFO — preserves every delta tile!)
+                let pending_frame = wr_queue.lock().await.pop_front();
                 if let Some(frame_msg) = pending_frame {
                     if let Message::VideoFrame(ref vf) = frame_msg {
                         let mut q = wr_sent_at.lock().await;
