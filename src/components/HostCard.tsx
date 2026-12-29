@@ -41,12 +41,19 @@ export function HostCard({
     : "Local network IPv4 address";
 
   const badgeText = (() => {
-    if (!status?.running) return "STARTING";
-    if (status.error) return "ERROR";
-    if (status.relay_status === "online") return `PORT ${status.port} · RELAY`;
-    if (status.upnp_external_ip) return `PORT ${status.port} · WAN`;
-    return `PORT ${status.port} · LAN`;
+    if (!status?.running) return "Starting";
+    if (status.error) return "Error";
+    if (status.relay_status === "online") return "Custom Relay";
+    if (status.p2p_status === "ready") return "Global P2P";
+    if (status.upnp_external_ip) return "WAN Ready";
+    return "LAN Ready";
   })();
+  const p2pTag =
+    status?.p2p_status === "ready"
+      ? status.dir_status && status.dir_status !== "starting" && status.dir_status !== "offline"
+        ? `P2P · ${status.dir_status}`
+        : "Auto P2P"
+      : endpointTag;
 
   function handleCopyCode() {
     onCopy(code, "Session code copied");
@@ -136,7 +143,7 @@ export function HostCard({
             <Wifi size={12} />
             {directEndpoint}
           </span>
-          <span className="endpoint-tag">{endpointTag}</span>
+          <span className="endpoint-tag">{p2pTag}</span>
         </div>
       </div>
 

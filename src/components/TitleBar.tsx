@@ -36,7 +36,8 @@ export function TitleBar({
     if (!hostStatus) return "Starting";
     if (hostStatus.error) return "Error";
     if (hostStatus.active_session) return "Live session";
-    if (hostStatus.relay_status === "online") return "LAN + Relay";
+    if (hostStatus.relay_status === "online") return "Relay connected";
+    if (hostStatus.p2p_status === "ready") return "Global P2P";
     if (hostStatus.running) return "Ready";
     return "Offline";
   })();

@@ -8,6 +8,8 @@ mod input;
 mod integration_tests;
 mod local_stream;
 mod memory;
+mod nostr_dir;
+mod p2p;
 mod updater;
 mod upnp;
 mod viewer;
@@ -473,7 +475,13 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
             let host = HostRuntime::new(handle.clone(), config.clone(), peers.clone());
-            let viewer = ViewerRuntime::new(handle.clone(), config.clone(), peers.clone(), local_stream);
+            let viewer = ViewerRuntime::new(
+                handle.clone(),
+                config.clone(),
+                peers.clone(),
+                local_stream,
+                host.clone(),
+            );
 
             // Auto-start the built-in host server on launch so the user gets a live 5-char code immediately.
             let host_boot = host.clone();

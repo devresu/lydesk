@@ -73,6 +73,8 @@ export interface HostStatus {
   upnp_external_ip: string | null;
   upnp_status: string | null;
   relay_status: string;
+  p2p_status: string;
+  dir_status: string;
   elevated: boolean;
   error: string | null;
   active_session: ActiveHostSession | null;

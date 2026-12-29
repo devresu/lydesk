@@ -1,7 +1,11 @@
 use crate::clipboard;
 use crate::config::AppConfig;
+use crate::host::HostRuntime;
 use crate::local_stream::{LocalStreamServer, UiStreamEvent};
 use crate::memory::trim_tree_working_set;
+use crate::nostr_dir::{self, DEFAULT_NOSTR_RELAYS};
+use crate::p2p::{self, PeerStream};
+use futures_util::StreamExt;
 use lydesk_core::discovery::{bind_discovery_socket, send_query, PeerRegistry};
 use lydesk_core::relay_proto::{read_ctrl, tune_tcp_socket, write_ctrl, RelayMessage};
 use lydesk_core::{
@@ -73,11 +77,17 @@ struct ActiveViewer {
     next_file_id: AtomicU64,
 }
 
+enum TransportHandle {
+    Tcp,
+    Iroh(iroh::endpoint::Connection),
+}
+
 pub struct ViewerRuntime {
     app: AppHandle,
     config: Arc<RwLock<AppConfig>>,
     peers: PeerRegistry,
     local_stream: LocalStreamServer,
+    host: Arc<HostRuntime>,
     active: Mutex<Option<ActiveViewer>>,
 }
 
@@ -87,12 +97,14 @@ impl ViewerRuntime {
         config: Arc<RwLock<AppConfig>>,
         peers: PeerRegistry,
         local_stream: LocalStreamServer,
+        host: Arc<HostRuntime>,
     ) -> Arc<Self> {
         Arc::new(Self {
             app,
             config,
             peers,
             local_stream,
+            host,
             active: Mutex::new(None),
         })
     }
@@ -137,7 +149,7 @@ impl ViewerRuntime {
         };
         self.emit_state(dto.clone()).await;
 
-        let (stream, auth_code, transport_mode) =
+        let (stream, auth_code, transport_mode, transport_handle) =
             match self.resolve_and_connect(&parsed, &cfg, direct_code_fallback).await {
                 Ok(v) => v,
                 Err(err) => {
@@ -395,7 +407,35 @@ impl ViewerRuntime {
         // Main receiver loop
         let me = self.clone();
         let stats_codec = dto.codec_name.clone();
-        let stats_transport = dto.transport_mode.clone();
+        let stats_transport = Arc::new(RwLock::new(dto.transport_mode.clone()));
+        let path_watcher_task = if let TransportHandle::Iroh(ref conn) = transport_handle {
+            let conn_c = conn.clone();
+            let tr_c = stats_transport.clone();
+            let stop_c = disconnect.clone();
+            Some(tokio::spawn(async move {
+                let mut stream = conn_c.paths_stream();
+                while let Some(paths) = stream.next().await {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    for p in paths.iter() {
+                        if p.is_selected() {
+                            let label = if p.is_ip() {
+                                "P2P Direct"
+                            } else if p.is_relay() {
+                                "P2P Relay"
+                            } else {
+                                "P2P QUIC"
+                            };
+                            *tr_c.write().await = label.to_string();
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         let mut session_dto = dto;
         let mut end_reason: Option<String> = None;
 
@@ -426,6 +466,7 @@ impl ViewerRuntime {
                         let elapsed = stats_tick.elapsed().as_secs_f32().max(0.001);
                         let fps = frames_in_window as f32 / elapsed;
                         let kbps = (bytes_in_window as f32 * 8.0) / 1000.0 / elapsed;
+                        let cur_transport = stats_transport.read().await.clone();
                         let _ = me.app.emit(
                             "viewer-stats",
                             ViewerStatsDto {
@@ -440,7 +481,7 @@ impl ViewerRuntime {
                                 src_width: last_res.2,
                                 src_height: last_res.3,
                                 dropped_frames,
-                                transport_mode: stats_transport.clone(),
+                                transport_mode: cur_transport,
                                 codec_name: stats_codec.clone(),
                             },
                         );
@@ -568,6 +609,12 @@ impl ViewerRuntime {
             }
 
             disconnect.store(true, Ordering::SeqCst);
+            if let Some(pw) = path_watcher_task {
+                pw.abort();
+            }
+            if let TransportHandle::Iroh(conn) = transport_handle {
+                conn.close(0u32.into(), b"viewer disconnect");
+            }
             ui_task.abort();
             writer_task.abort();
             ping_task.abort();
@@ -594,7 +641,7 @@ impl ViewerRuntime {
         parsed: &ParsedTarget,
         cfg: &AppConfig,
         code_fallback: Option<String>,
-    ) -> Result<(TcpStream, String, String), String> {
+    ) -> Result<(Box<dyn PeerStream>, String, String, TransportHandle), String> {
         match parsed {
             ParsedTarget::Direct { host, port, code } => {
                 let auth_code = code
@@ -612,186 +659,264 @@ impl ViewerRuntime {
                 .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
                 .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
                 tune_tcp_socket(&stream);
-                Ok((stream, auth_code, "Direct IP".into()))
+                Ok((
+                    Box::new(stream),
+                    auth_code,
+                    "Direct IP".into(),
+                    TransportHandle::Tcp,
+                ))
             }
             ParsedTarget::Code(code) => {
-                // 1) Check LAN discovery cache first; otherwise broadcast active query.
-                if self.peers.lookup(code).is_none() {
-                    if let Ok(sock) = bind_discovery_socket(0) {
-                        send_query(&sock, code).await;
-                        let sock = Arc::new(sock);
-                        let reg = self.peers.clone();
-                        let s_clone = sock.clone();
-                        let recv_task = tokio::spawn(async move {
-                            let mut buf = [0u8; 1024];
-                            while let Ok((n, src)) = s_clone.recv_from(&mut buf).await {
-                                if let Some(lydesk_core::discovery::DiscoveryPacket::Beacon {
-                                    code: bc,
-                                    name,
-                                    port,
-                                    requires_approval,
-                                    requires_passcode,
-                                }) = lydesk_core::discovery::decode_packet(&buf[..n])
-                                {
-                                    reg.upsert(lydesk_core::discovery::DiscoveredPeer {
-                                        code: bc,
-                                        name,
-                                        addr: src.ip().to_string(),
-                                        port,
-                                        requires_approval,
-                                        requires_passcode,
-                                        last_seen: None,
-                                    });
-                                }
-                            }
-                        });
-                        // Wait up to 700ms for instant LAN response (25 ms poll)
-                        for _ in 0..28 {
-                            if self.peers.lookup(code).is_some() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                        recv_task.abort();
-                    }
-                }
-
+                // 1) Fast path: already cached on LAN
                 if let Some(peer) = self.peers.lookup(code) {
                     if let Ok(Ok(stream)) = tokio::time::timeout(
-                        Duration::from_secs(4),
+                        Duration::from_secs(3),
                         TcpStream::connect((peer.addr.as_str(), peer.port)),
                     )
                     .await
                     {
                         tune_tcp_socket(&stream);
-                        return Ok((stream, code.clone(), "LAN Direct".into()));
+                        return Ok((
+                            Box::new(stream),
+                            code.clone(),
+                            "LAN Direct".into(),
+                            TransportHandle::Tcp,
+                        ));
                     }
                 }
 
-                // 2) Try configured Relay / Rendezvous Server for Internet-wide 5-char code resolution
-                let relay_raw = cfg.relay_server.trim();
-                if !relay_raw.is_empty() {
-                    let relay_addr = if relay_raw.contains(':') {
-                        relay_raw.to_string()
-                    } else {
-                        format!("{relay_raw}:{DEFAULT_RELAY_PORT}")
-                    };
-                    let mut ctrl = tokio::time::timeout(
-                        Duration::from_secs(6),
-                        TcpStream::connect(&relay_addr),
+                // 2) Parallel lookup: LAN UDP query AND encrypted Nostr WSS (port 443) directory lookup
+                let code_dir = code.clone();
+                let dir_task = tokio::spawn(async move {
+                    nostr_dir::lookup_record(DEFAULT_NOSTR_RELAYS, &code_dir).await
+                });
+
+                if let Ok(sock) = bind_discovery_socket(0) {
+                    send_query(&sock, code).await;
+                    let sock = Arc::new(sock);
+                    let reg = self.peers.clone();
+                    let s_clone = sock.clone();
+                    let recv_task = tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        while let Ok((n, src)) = s_clone.recv_from(&mut buf).await {
+                            if let Some(lydesk_core::discovery::DiscoveryPacket::Beacon {
+                                code: bc,
+                                name,
+                                port,
+                                requires_approval,
+                                requires_passcode,
+                            }) = lydesk_core::discovery::decode_packet(&buf[..n])
+                            {
+                                reg.upsert(lydesk_core::discovery::DiscoveredPeer {
+                                    code: bc,
+                                    name,
+                                    addr: src.ip().to_string(),
+                                    port,
+                                    requires_approval,
+                                    requires_passcode,
+                                    last_seen: None,
+                                });
+                            }
+                        }
+                    });
+                    // Give LAN up to 450 ms first so same-Wi-Fi peers connect directly with <1 ms RTT
+                    for _ in 0..18 {
+                        if self.peers.lookup(code).is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    recv_task.abort();
+                }
+
+                if let Some(peer) = self.peers.lookup(code) {
+                    if let Ok(Ok(stream)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        TcpStream::connect((peer.addr.as_str(), peer.port)),
                     )
                     .await
-                    .map_err(|_| format!("Relay server {relay_addr} timed out"))?
-                    .map_err(|e| format!("Could not reach relay {relay_addr}: {e}"))?;
-                    tune_tcp_socket(&ctrl);
-                    let access_key = {
-                        let k = cfg.relay_key.trim();
-                        if k.is_empty() {
-                            None
-                        } else {
-                            Some(k.to_string())
-                        }
-                    };
-
-                    write_ctrl(
-                        &mut ctrl,
-                        &RelayMessage::ViewerLookup {
-                            code: code.clone(),
-                            access_key,
-                        },
-                    )
-                        .await
-                        .map_err(|e| format!("Relay lookup send failed: {e}"))?;
-                    let ack = tokio::time::timeout(Duration::from_secs(6), read_ctrl(&mut ctrl))
-                        .await
-                        .map_err(|_| "Relay lookup timed out".to_string())?
-                        .map_err(|e| format!("Relay lookup failed: {e}"))?;
-
-                    match ack {
-                        RelayMessage::ViewerLookupAck {
-                            ok: true,
-                            host_public_addr,
-                            host_local_addrs,
-                            bridge_id,
-                            ..
-                        } => {
-                            // Happy-Eyeballs parallel race: dial all local + public direct candidates simultaneously
-                            let mut candidates = host_local_addrs;
-                            if let Some(pa) = host_public_addr {
-                                if !candidates.contains(&pa) {
-                                    candidates.push(pa);
-                                }
-                            }
-                            if !candidates.is_empty() {
-                                let mut join_set = tokio::task::JoinSet::new();
-                                for cand in candidates {
-                                    join_set.spawn(async move { TcpStream::connect(&cand).await });
-                                }
-                                let race = tokio::time::timeout(Duration::from_millis(650), async {
-                                    while let Some(res) = join_set.join_next().await {
-                                        if let Ok(Ok(stream)) = res {
-                                            return Some(stream);
-                                        }
-                                    }
-                                    None
-                                })
-                                .await;
-                                join_set.abort_all();
-                                if let Ok(Some(stream)) = race {
-                                    tune_tcp_socket(&stream);
-                                    return Ok((stream, code.clone(), "Direct P2P".into()));
-                                }
-                            }
-
-                            // Seamlessly bridge encrypted bytes through relay
-                            let bid = bridge_id
-                                .ok_or_else(|| "Relay did not provide bridge ID".to_string())?;
-                            let mut bridge = tokio::time::timeout(
-                                Duration::from_secs(6),
-                                TcpStream::connect(&relay_addr),
-                            )
-                            .await
-                            .map_err(|_| "Relay bridge timed out".to_string())?
-                            .map_err(|e| format!("Relay bridge connect failed: {e}"))?;
-                            tune_tcp_socket(&bridge);
-                            write_ctrl(
-                                &mut bridge,
-                                &RelayMessage::BridgeAttach {
-                                    role: "viewer".into(),
-                                    bridge_id: bid,
-                                    token: None,
-                                },
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                            match tokio::time::timeout(
-                                Duration::from_secs(15),
-                                read_ctrl(&mut bridge),
-                            )
-                            .await
-                            {
-                                Ok(Ok(RelayMessage::BridgeReady { .. })) => {
-                                    return Ok((bridge, code.clone(), "Relay E2EE".into()));
-                                }
-                                Ok(Ok(RelayMessage::BridgeError { error, .. })) => {
-                                    return Err(format!("Relay bridge failed: {error}"));
-                                }
-                                _ => {
-                                    return Err("Host did not join the relay bridge in time".into());
-                                }
-                            }
-                        }
-                        RelayMessage::ViewerLookupAck { error, .. } => {
-                            return Err(error.unwrap_or_else(|| format!("Code {code} not found on relay")));
-                        }
-                        _ => return Err("Unexpected response from relay server".into()),
+                    {
+                        dir_task.abort();
+                        tune_tcp_socket(&stream);
+                        return Ok((
+                            Box::new(stream),
+                            code.clone(),
+                            "LAN Direct".into(),
+                            TransportHandle::Tcp,
+                        ));
                     }
                 }
 
-                Err(format!(
-                    "Could not find {code} on your local network. For connections over the Internet, configure a LyDesk Relay server in Settings or connect with {code}@HOST_IP:PORT."
-                ))
+                // 3) If user explicitly configured a custom self-hosted relay, try it first
+                let relay_raw = cfg.relay_server.trim();
+                if !relay_raw.is_empty() {
+                    if let Ok(res) = self.connect_via_custom_relay(code, relay_raw, cfg).await {
+                        dir_task.abort();
+                        return Ok(res);
+                    }
+                }
+
+                // 4) Serverless global P2P via Iroh (direct UDP hole punch + automatic port-443 HTTPS relay fallback!)
+                let dir_res = dir_task
+                    .await
+                    .map_err(|_| "Directory lookup interrupted".to_string())?;
+                match dir_res {
+                    Ok(rec) => {
+                        let target_addr = p2p::deserialize_endpoint_addr(&rec.endpoint_addr_json)?;
+                        let ep = match self.host.p2p_endpoint().await {
+                            Some(e) => e,
+                            None => p2p::bind_p2p_endpoint().await?,
+                        };
+                        let _ = tokio::time::timeout(Duration::from_secs(4), ep.online()).await;
+                        let conn = tokio::time::timeout(
+                            Duration::from_secs(18),
+                            ep.connect(target_addr, p2p::LYDESK_ALPN),
+                        )
+                        .await
+                        .map_err(|_| "Timed out establishing encrypted P2P connection".to_string())?
+                        .map_err(|e| format!("Could not establish P2P connection: {e}"))?;
+
+                        let joined = p2p::open_p2p_bi(&conn).await?;
+                        let via = p2p::describe_connection_path(&conn).to_string();
+                        return Ok((
+                            Box::new(joined),
+                            code.clone(),
+                            via,
+                            TransportHandle::Iroh(conn),
+                        ));
+                    }
+                    Err(dir_err) => {
+                        if !relay_raw.is_empty() {
+                            return self.connect_via_custom_relay(code, relay_raw, cfg).await;
+                        }
+                        Err(dir_err)
+                    }
+                }
             }
+        }
+    }
+
+    async fn connect_via_custom_relay(
+        &self,
+        code: &str,
+        relay_raw: &str,
+        cfg: &AppConfig,
+    ) -> Result<(Box<dyn PeerStream>, String, String, TransportHandle), String> {
+        let relay_addr = if relay_raw.contains(':') {
+            relay_raw.to_string()
+        } else {
+            format!("{relay_raw}:{DEFAULT_RELAY_PORT}")
+        };
+        let mut ctrl = tokio::time::timeout(
+            Duration::from_secs(6),
+            TcpStream::connect(&relay_addr),
+        )
+        .await
+        .map_err(|_| format!("Relay server {relay_addr} timed out"))?
+        .map_err(|e| format!("Could not reach relay {relay_addr}: {e}"))?;
+        tune_tcp_socket(&ctrl);
+        let access_key = {
+            let k = cfg.relay_key.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some(k.to_string())
+            }
+        };
+
+        write_ctrl(
+            &mut ctrl,
+            &RelayMessage::ViewerLookup {
+                code: code.to_string(),
+                access_key,
+            },
+        )
+        .await
+        .map_err(|e| format!("Relay lookup send failed: {e}"))?;
+        let ack = tokio::time::timeout(Duration::from_secs(6), read_ctrl(&mut ctrl))
+            .await
+            .map_err(|_| "Relay lookup timed out".to_string())?
+            .map_err(|e| format!("Relay lookup failed: {e}"))?;
+
+        match ack {
+            RelayMessage::ViewerLookupAck {
+                ok: true,
+                host_public_addr,
+                host_local_addrs,
+                bridge_id,
+                ..
+            } => {
+                // Happy-Eyeballs parallel race across direct candidates
+                let mut candidates = host_local_addrs;
+                if let Some(pa) = host_public_addr {
+                    if !candidates.contains(&pa) {
+                        candidates.push(pa);
+                    }
+                }
+                if !candidates.is_empty() {
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for cand in candidates {
+                        join_set.spawn(async move { TcpStream::connect(&cand).await });
+                    }
+                    let race = tokio::time::timeout(Duration::from_millis(650), async {
+                        while let Some(res) = join_set.join_next().await {
+                            if let Ok(Ok(stream)) = res {
+                                return Some(stream);
+                            }
+                        }
+                        None
+                    })
+                    .await;
+                    join_set.abort_all();
+                    if let Ok(Some(stream)) = race {
+                        tune_tcp_socket(&stream);
+                        return Ok((
+                            Box::new(stream),
+                            code.to_string(),
+                            "Direct P2P".into(),
+                            TransportHandle::Tcp,
+                        ));
+                    }
+                }
+
+                // Seamlessly bridge encrypted bytes through custom relay
+                let bid = bridge_id
+                    .ok_or_else(|| "Relay did not provide bridge ID".to_string())?;
+                let mut bridge = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    TcpStream::connect(&relay_addr),
+                )
+                .await
+                .map_err(|_| "Relay bridge timed out".to_string())?
+                .map_err(|e| format!("Relay bridge connect failed: {e}"))?;
+                tune_tcp_socket(&bridge);
+                write_ctrl(
+                    &mut bridge,
+                    &RelayMessage::BridgeAttach {
+                        role: "viewer".into(),
+                        bridge_id: bid,
+                        token: None,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                match tokio::time::timeout(Duration::from_secs(15), read_ctrl(&mut bridge)).await {
+                    Ok(Ok(RelayMessage::BridgeReady { .. })) => Ok((
+                        Box::new(bridge),
+                        code.to_string(),
+                        "Relay E2EE".into(),
+                        TransportHandle::Tcp,
+                    )),
+                    Ok(Ok(RelayMessage::BridgeError { error, .. })) => {
+                        Err(format!("Relay bridge failed: {error}"))
+                    }
+                    _ => Err("Host did not join the relay bridge in time".into()),
+                }
+            }
+            RelayMessage::ViewerLookupAck { error, .. } => {
+                Err(error.unwrap_or_else(|| format!("Code {code} not found on relay")))
+            }
+            _ => Err("Unexpected response from relay server".into()),
         }
     }
 

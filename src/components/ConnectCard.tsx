@@ -62,7 +62,7 @@ export function ConnectCard({
       <div className="card-head">
         <div>
           <span className="card-eyebrow">Remote Desk</span>
-          <p className="card-desc">Enter a 5-character code or direct address</p>
+          <p className="card-desc">Connect with a 5-character code from anywhere</p>
         </div>
         <button
           type="button"
@@ -79,7 +79,7 @@ export function ConnectCard({
           <input
             type="text"
             className="address-input"
-            placeholder="K7M4X or CODE@IP:PORT"
+            placeholder="Enter 5-char code"
             value={address}
             onChange={(e) => handleAddressChange(e.target.value)}
             autoCorrect="off"
@@ -156,7 +156,7 @@ export function ConnectCard({
         </div>
         {nearbyPeers.length === 0 ? (
           <div className="empty-hint">
-            Listening for LyDesk peers on this network. Same-Wi-Fi devices appear here automatically.
+            Same-Wi-Fi devices appear here automatically. Any 5-character code connects over encrypted P2P.
           </div>
         ) : (
           <div className="peer-list">

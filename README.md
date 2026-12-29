@@ -5,10 +5,11 @@ Ultra-fast, end-to-end encrypted peer-to-peer remote desktop written in **Rust**
 ## Highlights
 
 - **Instant 5-Character Code:** On launch, LyDesk automatically starts its built-in host server and issues a random unambiguous 5-character letter+digit code (e.g., `K7M4X`, excluding `0/O/1/I`).
-- **Works on LAN & Across the Country:**
-  - **Same Network (LAN):** Zero-config UDP multicast/broadcast discovery (`239.255.47.92:47921`).
-  - **Direct IP / Tailscale / Port-Forward:** Connect anywhere with `CODE@IP:PORT`, backed by built-in **RFC 5389 STUN** public IP discovery and optional **UPnP** router port mapping.
-  - **Across the Open Internet (`lydesk-relay`):** Self-hostable Rust rendezvous & encrypted byte-relay server (with one-command `fly.toml`, `railway.json`, and `render.yaml` deploy configs) so 5-character codes work nationwide across NATs without exposing plaintext.
+- **Works on LAN & Across the Country — Zero Server Setup (v2.0.0):**
+  - **Same Network (LAN):** Zero-config UDP multicast/broadcast discovery (`239.255.47.92:47921`) with <1 ms RTT.
+  - **Global Serverless P2P (Iroh + Encrypted WSS 443 Directory):** Open LyDesk on both PCs, share the 5-character code, and connect anywhere in the world — **no server to host, no credit card, no router port-forwarding**. Uses encrypted NIP-78 replaceable events over port-443 WSS Nostr relays (`relay.damus.io`, `nos.lol`, `relay.primal.net`, `offchain.pub`) to resolve `code → EndpointAddr` (ciphertext only; relays never see the code or IPs), then dials via **Iroh QUIC** with **automatic UDP hole punching** and built-in **NAT-PMP/PCP/UPnP portmapper**.
+  - **Strict Firewall / Symmetric NAT Fallback:** If a firewall or symmetric NAT blocks direct UDP, both signaling (WSS port 443) and Iroh's relay fallback (HTTPS/TLS port 443) keep the encrypted session connected seamlessly, and Iroh continuously tries to upgrade to direct P2P mid-session.
+  - **Direct IP / Tailscale / Optional Self-Hosted Relay:** Still supports `CODE@IP:PORT` and optional custom `lydesk-relay` servers (`fly.toml`, `railway.json`, `render.yaml`) if you want your own private infrastructure.
 - **Uncapped High-FPS LYD1 Hybrid Codec (v1.5.0):**
   - Target **60, 120, 144, 240 FPS**, or **Max (uncapped — paces directly to monitor Hz)** from Settings or live in the viewer bottom dock.
   - **RTT-adaptive BDP credit window (`3..=12` unacked frames)** + **2 MB TCP socket buffers** + **128 KB relay copy buffers** keep cross-country high-RTT links running smoothly instead of stalling at low FPS.

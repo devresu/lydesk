@@ -6,6 +6,8 @@ use crate::config::{received_files_dir, AppConfig};
 use crate::curtain::PrivacyCurtain;
 use crate::input::InputInjector;
 use crate::memory::trim_tree_working_set;
+use crate::nostr_dir::{self, DirectoryRecord, DEFAULT_NOSTR_RELAYS};
+use crate::p2p::{self, PeerStream};
 use crate::upnp::{local_ipv4_addrs, map_port};
 use lydesk_core::discovery::{
     bind_discovery_socket, decode_packet, send_beacon, DiscoveryPacket, PeerRegistry,
@@ -21,7 +23,7 @@ use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -45,6 +47,8 @@ pub struct HostStatusDto {
     pub upnp_external_ip: Option<String>,
     pub upnp_status: Option<String>,
     pub relay_status: String, // "disabled" | "connecting" | "online" | "error: ..."
+    pub p2p_status: String,   // "starting" | "ready" | "error: ..."
+    pub dir_status: String,   // "starting" | "N/M relays" | "offline"
     pub elevated: bool,
     pub error: Option<String>,
     pub active_session: Option<ActiveHostSessionDto>,
@@ -99,23 +103,26 @@ struct ActiveSessionControl {
 
 #[derive(Default)]
 struct RateLimiter {
-    attempts: HashMap<IpAddr, Vec<Instant>>,
+    attempts: HashMap<String, Vec<Instant>>,
 }
 
 impl RateLimiter {
-    fn is_blocked(&mut self, ip: IpAddr) -> bool {
+    fn is_blocked(&mut self, key: &str) -> bool {
         let now = Instant::now();
-        let entry = self.attempts.entry(ip).or_default();
+        let entry = self.attempts.entry(key.to_string()).or_default();
         entry.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
         entry.len() >= 5
     }
 
-    fn record_failure(&mut self, ip: IpAddr) {
-        self.attempts.entry(ip).or_default().push(Instant::now());
+    fn record_failure(&mut self, key: &str) {
+        self.attempts
+            .entry(key.to_string())
+            .or_default()
+            .push(Instant::now());
     }
 
-    fn clear(&mut self, ip: IpAddr) {
-        self.attempts.remove(&ip);
+    fn clear(&mut self, key: &str) {
+        self.attempts.remove(key);
     }
 }
 
@@ -145,8 +152,12 @@ pub struct HostRuntime {
     upnp_external_ip: RwLock<Option<String>>,
     upnp_status: RwLock<Option<String>>,
     relay_status: RwLock<String>,
+    p2p_status: RwLock<String>,
+    dir_status: RwLock<String>,
+    p2p_endpoint: RwLock<Option<iroh::Endpoint>>,
     relay_reload: Notify,
     beacon_notify: Notify,
+    p2p_notify: Notify,
     handshake_limit: Arc<Semaphore>,
     pending_approval: Mutex<Option<PendingApproval>>,
     next_request_id: Mutex<u64>,
@@ -169,8 +180,12 @@ impl HostRuntime {
             upnp_external_ip: RwLock::new(None),
             upnp_status: RwLock::new(None),
             relay_status: RwLock::new("disabled".into()),
+            p2p_status: RwLock::new("starting".into()),
+            dir_status: RwLock::new("starting".into()),
+            p2p_endpoint: RwLock::new(None),
             relay_reload: Notify::new(),
             beacon_notify: Notify::new(),
+            p2p_notify: Notify::new(),
             handshake_limit: Arc::new(Semaphore::new(8)),
             pending_approval: Mutex::new(None),
             next_request_id: Mutex::new(1),
@@ -196,6 +211,8 @@ impl HostRuntime {
             upnp_external_ip: self.upnp_external_ip.read().await.clone(),
             upnp_status: self.upnp_status.read().await.clone(),
             relay_status: self.relay_status.read().await.clone(),
+            p2p_status: self.p2p_status.read().await.clone(),
+            dir_status: self.dir_status.read().await.clone(),
             elevated: is_process_elevated(),
             error: self.error.read().await.clone(),
             active_session,
@@ -212,12 +229,17 @@ impl HostRuntime {
         self.code.read().await.clone()
     }
 
+    pub async fn p2p_endpoint(&self) -> Option<iroh::Endpoint> {
+        self.p2p_endpoint.read().await.clone()
+    }
+
     pub async fn rotate_code(&self) -> String {
         let new_code = generate_code();
         *self.code.write().await = new_code.clone();
         *self.relay_token.write().await = random_token();
         self.relay_reload.notify_one();
         self.beacon_notify.notify_one();
+        self.p2p_notify.notify_one();
         self.emit_status().await;
         new_code
     }
@@ -225,6 +247,7 @@ impl HostRuntime {
     pub fn notify_config_changed(&self) {
         self.relay_reload.notify_one();
         self.beacon_notify.notify_one();
+        self.p2p_notify.notify_one();
     }
 
     pub async fn respond_approval(&self, request_id: u64, decision: ApprovalDecision) -> Result<(), String> {
@@ -369,6 +392,13 @@ impl HostRuntime {
         let stun_self = self.clone();
         tokio::spawn(async move {
             stun_self.refresh_stun().await;
+        });
+
+        // Serverless global P2P (Iroh QUIC + hole punching + port-443 HTTPS relay fallback)
+        // + encrypted Nostr WSS (port 443) 5-char code directory
+        let p2p_self = self.clone();
+        tokio::spawn(async move {
+            p2p_self.run_p2p_loop().await;
         });
 
         // Global emergency disconnect hotkey (Ctrl+Alt+Shift+Q)
@@ -749,13 +779,110 @@ impl HostRuntime {
         }
     }
 
+    async fn run_p2p_loop(self: Arc<Self>) {
+        *self.p2p_status.write().await = "starting".into();
+        *self.dir_status.write().await = "starting".into();
+        self.emit_status().await;
+
+        let endpoint = match p2p::bind_p2p_endpoint().await {
+            Ok(ep) => ep,
+            Err(e) => {
+                warn!("Global P2P unavailable: {e}");
+                *self.p2p_status.write().await = format!("error: {e}");
+                *self.dir_status.write().await = "offline".into();
+                self.emit_status().await;
+                return;
+            }
+        };
+
+        *self.p2p_endpoint.write().await = Some(endpoint.clone());
+        // Briefly wait for home HTTPS/443 relay registration so strict firewalls work immediately
+        let _ = tokio::time::timeout(Duration::from_secs(6), endpoint.online()).await;
+        *self.p2p_status.write().await = "ready".into();
+        self.emit_status().await;
+        info!("Global P2P endpoint ready: {}", endpoint.id());
+
+        // Directory publisher task (publishes encrypted EndpointAddr across WSS port-443 Nostr pool)
+        let pub_self = self.clone();
+        let pub_ep = endpoint.clone();
+        tokio::spawn(async move {
+            let signing_key = nostr_dir::generate_signing_key();
+            loop {
+                let code = pub_self.code.read().await.clone();
+                let (host_name, requires_approval, requires_passcode) = {
+                    let cfg = pub_self.config.read().await;
+                    (cfg.device_name.clone(), cfg.require_approval, cfg.has_passcode())
+                };
+                if let Ok(addr_json) = p2p::serialize_endpoint_addr(&pub_ep.addr()) {
+                    let rec = DirectoryRecord {
+                        code,
+                        host_name,
+                        endpoint_addr_json: addr_json,
+                        ts: nostr_dir::now_unix_secs(),
+                        requires_approval,
+                        requires_passcode,
+                    };
+                    let outcome =
+                        nostr_dir::publish_record(DEFAULT_NOSTR_RELAYS, &signing_key, rec).await;
+                    let next_status = if outcome.ok_count > 0 {
+                        format!("{}/{} relays", outcome.ok_count, outcome.total)
+                    } else {
+                        "offline".into()
+                    };
+                    *pub_self.dir_status.write().await = next_status;
+                    pub_self.emit_status().await;
+                }
+
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(90)) => {}
+                    _ = pub_self.p2p_notify.notified() => {}
+                }
+            }
+        });
+
+        // Incoming Iroh QUIC accept loop (direct UDP hole punch OR automatic HTTPS/443 relay fallback)
+        while let Some(incoming) = endpoint.accept().await {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                let via = p2p::describe_connection_path(&conn).to_string();
+                let remote_id = conn.remote_id().to_string();
+                let short_id = if remote_id.len() > 12 {
+                    format!("{}…", &remote_id[..12])
+                } else {
+                    remote_id.clone()
+                };
+                let Ok(stream) = p2p::accept_p2p_bi(&conn).await else {
+                    conn.close(0u32.into(), b"no bi stream");
+                    return;
+                };
+                me.handle_incoming_stream(stream, format!("p2p:{remote_id}"), short_id, via)
+                    .await;
+                conn.close(0u32.into(), b"session ended");
+            });
+        }
+    }
+
     async fn handle_incoming(self: Arc<Self>, stream: TcpStream, peer: SocketAddr, via: String) {
+        let ip_str = peer.ip().to_string();
+        self.handle_incoming_stream(stream, ip_str.clone(), ip_str, via)
+            .await;
+    }
+
+    async fn handle_incoming_stream<S: PeerStream>(
+        self: Arc<Self>,
+        stream: S,
+        rate_key: String,
+        peer: String,
+        via: String,
+    ) {
         let Ok(_hs_permit) = self.handshake_limit.clone().try_acquire_owned() else {
             warn!("Dropping excess concurrent handshake from {peer}");
             return;
         };
-        let ip = peer.ip();
-        let blocked = self.rate_limiter.lock().await.is_blocked(ip);
+        let blocked = self.rate_limiter.lock().await.is_blocked(&rate_key);
         let busy = self.active_session.lock().await.is_some();
 
         let reject_code = if blocked {
@@ -777,11 +904,11 @@ impl HostRuntime {
         .await
         {
             Ok(Ok(res)) => {
-                self.rate_limiter.lock().await.clear(ip);
+                self.rate_limiter.lock().await.clear(&rate_key);
                 res
             }
             Ok(Err(lydesk_core::CryptoError::InvalidCredentials)) => {
-                self.rate_limiter.lock().await.record_failure(ip);
+                self.rate_limiter.lock().await.record_failure(&rate_key);
                 warn!("Rejected invalid credentials from {peer}");
                 return;
             }
@@ -811,7 +938,7 @@ impl HostRuntime {
             let dto = IncomingRequestDto {
                 request_id: req_id,
                 client_name: client.client_name.clone(),
-                remote_addr: format!("{ip} ({via})"),
+                remote_addr: format!("{peer} ({via})"),
                 requested_view_only: client.view_only,
                 expires_in_secs: 30,
             };
@@ -921,7 +1048,7 @@ impl HostRuntime {
                 curtain: curtain_slot.clone(),
                 dto: ActiveHostSessionDto {
                     client_name: client.client_name.clone(),
-                    remote_addr: format!("{ip} ({via})"),
+                    remote_addr: format!("{peer} ({via})"),
                     allow_control,
                     allow_clipboard: cfg_snapshot.default_allow_clipboard,
                     allow_files: cfg_snapshot.default_allow_files,

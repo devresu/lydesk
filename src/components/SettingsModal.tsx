@@ -196,7 +196,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v1.6.0</span>
+            <span>v2.0.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -665,7 +665,7 @@ export function SettingsModal({
                       Refresh STUN
                     </button>
                   </div>
-                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr 1fr" }}>
+                  <div className="mem-stats-grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
                     <div>
                       <span className="mem-k">LAN Discovery</span>
                       <span className="mem-v mono" style={{ fontSize: 12 }}>
@@ -673,21 +673,25 @@ export function SettingsModal({
                       </span>
                     </div>
                     <div>
-                      <span className="mem-k">Public STUN</span>
+                      <span className="mem-k">Global P2P (Iroh)</span>
                       <span className="mem-v mono" style={{ fontSize: 12 }}>
-                        {(stunIpOverride !== undefined ? stunIpOverride : hostStatus?.stun_public_ip) ?? "Not detected"}
+                        {hostStatus?.p2p_status === "ready"
+                          ? "Ready · UDP + 443 fallback"
+                          : hostStatus?.p2p_status?.startsWith("error:")
+                          ? "Error"
+                          : "Starting…"}
                       </span>
                     </div>
                     <div>
-                      <span className="mem-k">Relay Server</span>
+                      <span className="mem-k">Code Directory</span>
                       <span className="mem-v mono" style={{ fontSize: 12 }}>
-                        {hostStatus?.relay_status === "online"
-                          ? "Online"
-                          : hostStatus?.relay_status === "connecting"
-                          ? "Connecting"
-                          : hostStatus?.relay_status?.startsWith("error:")
-                          ? "Error"
-                          : "Disabled"}
+                        {hostStatus?.dir_status ?? "Starting…"}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="mem-k">Public STUN</span>
+                      <span className="mem-v mono" style={{ fontSize: 12 }}>
+                        {(stunIpOverride !== undefined ? stunIpOverride : hostStatus?.stun_public_ip) ?? "Not detected"}
                       </span>
                     </div>
                   </div>
@@ -715,7 +719,7 @@ export function SettingsModal({
                     </button>
                   </div>
                   <span className="field-hint">
-                    Leave blank for zero-config LAN discovery and direct IP connections. Deploy the bundled lydesk-relay server across the Internet using fly.toml, railway.json, or render.yaml to connect 5-character codes nationwide.
+                    Optional. Global P2P with automatic HTTPS/443 relay fallback works out of the box with no setup. Only enter a custom lydesk-relay address if you self-host a private server.
                   </span>
                   {relayTest && (
                     <div className="inline-alert" style={{ marginTop: 2 }}>

@@ -316,18 +316,10 @@ export default function App() {
 
       <main className="main-content">
         <div className="hero-header">
-          <div>
-            <h1 className="hero-title">Direct remote desktop.</h1>
-            <p className="hero-sub">
-              End-to-end encrypted high-FPS screen sharing for LAN and across the Internet.
-            </p>
-          </div>
-          <span className="hero-badge">
-            {config.default_preset === "low_latency"
-              ? "LOW LATENCY"
-              : config.default_preset.toUpperCase()}{" "}
-            · {config.default_fps === 0 ? "UNCAPPED" : `${config.default_fps} FPS`}
-          </span>
+          <h1 className="hero-title">Direct remote desktop.</h1>
+          <p className="hero-sub">
+            Open on both PCs, share your 5-character code, and connect anywhere.
+          </p>
         </div>
 
         {bannerError && (
@@ -387,7 +379,7 @@ export default function App() {
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>LYD1 Hybrid · v1.6.0</span>
+            <span>v2.0.0</span>
           )}
         </div>
       </footer>
