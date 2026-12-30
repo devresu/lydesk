@@ -61,6 +61,7 @@ fn real_screen_capture_and_codec_benchmark() {
                 let _ = t.len();
                 "Tiles"
             }
+            FramePayload::H264AnnexB(_) => "H264AnnexB",
         }
     );
 
@@ -221,6 +222,7 @@ async fn lan_discovery_and_e2ee_tcp_session() {
     let hello = ClientHello {
         client_name: "TestViewer".into(),
         view_only: false,
+        supports_h264: true,
     };
     let mut cs = client_handshake(stream, &code, None, &hello).await.unwrap();
     cs.writer.send(&Message::Ping { ts_us: 777 }).await.unwrap();
@@ -266,6 +268,7 @@ async fn large_encrypted_frames_survive_aggressive_select_ticks() {
     let hello = ClientHello {
         client_name: "StressViewer".into(),
         view_only: false,
+        supports_h264: true,
     };
     let cs = client_handshake(stream, &code, None, &hello).await.unwrap();
     let mut reader = cs.reader;

@@ -123,6 +123,7 @@ impl ViewerRuntime {
         passcode: Option<String>,
         direct_code_fallback: Option<String>,
         view_only: bool,
+        supports_h264: bool,
     ) -> Result<(), String> {
         // End any previous session cleanly
         self.disconnect().await;
@@ -167,6 +168,7 @@ impl ViewerRuntime {
         let hello = ClientHello {
             client_name: cfg.device_name.clone(),
             view_only,
+            supports_h264: supports_h264 && cfg.preferred_codec != "lyd1",
         };
         let hs = match tokio::time::timeout(
             Duration::from_secs(12),
@@ -329,6 +331,9 @@ impl ViewerRuntime {
                             Some(UiStreamEvent::RequestKeyframe) => {
                                 let _ = ui_out.try_send(Message::RequestKeyframe);
                             }
+                            Some(UiStreamEvent::DisableH264) => {
+                                let _ = ui_out.try_send(Message::DisableH264);
+                            }
                             None => break,
                         }
                     }
@@ -409,7 +414,7 @@ impl ViewerRuntime {
 
         // Main receiver loop
         let me = self.clone();
-        let stats_codec = dto.codec_name.clone();
+        let mut stats_codec = dto.codec_name.clone();
         let stats_transport = Arc::new(RwLock::new(dto.transport_mode.clone()));
         let path_watcher_task = if let TransportHandle::Iroh(ref conn) = transport_handle {
             let conn_c = conn.clone();
@@ -536,7 +541,8 @@ impl ViewerRuntime {
                 match msg {
                     Message::VideoFrame(frame) => {
                         let approx_bytes = match &frame.payload {
-                            lydesk_core::FramePayload::FullJpeg(b) => b.len(),
+                            lydesk_core::FramePayload::FullJpeg(b)
+                            | lydesk_core::FramePayload::H264AnnexB(b) => b.len(),
                             lydesk_core::FramePayload::Tiles(ts) => ts.iter().fold(0usize, |acc, t| {
                                 acc + match &t.data {
                                     lydesk_core::TileData::Solid { .. } => 8,
@@ -629,6 +635,11 @@ impl ViewerRuntime {
                                 message,
                             },
                         );
+                    }
+                    Message::CodecChanged { codec_name } => {
+                        stats_codec = codec_name.clone();
+                        session_dto.codec_name = codec_name;
+                        me.emit_state(session_dto.clone()).await;
                     }
                     Message::Disconnect { reason } => {
                         end_reason = Some(reason);

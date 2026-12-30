@@ -43,6 +43,7 @@ const DEFAULT_CONFIG: PublicConfig = {
   default_fps: 120,
   resolution_cap: 0,
   capture_mode: "auto",
+  preferred_codec: "auto",
   low_ram_mode: false,
   adaptive_quality: true,
   show_remote_cursor: true,
@@ -232,6 +233,8 @@ export default function App() {
           passcode: passcode ?? null,
           directCodeFallback: directCodeFallback ?? null,
           viewOnly,
+          supportsH264:
+            typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined",
         });
         const boot = await invoke<BootstrapDto>("get_bootstrap");
         setConfig(boot.config);
@@ -389,7 +392,7 @@ export default function App() {
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>v2.2.0</span>
+            <span>v3.0.0</span>
           )}
         </div>
       </footer>

@@ -24,6 +24,7 @@ pub enum UiStreamEvent {
         decode_us: u32,
     },
     RequestKeyframe,
+    DisableH264,
 }
 
 const MAX_LOCAL_FRAMES: usize = 24;
@@ -304,6 +305,18 @@ impl LocalStreamServer {
                 }
                 buf
             }
+            FramePayload::H264AnnexB(annex_b) => {
+                let mut buf = Vec::with_capacity(14 + annex_b.len());
+                buf.push(0x05);
+                buf.extend_from_slice(&frame.frame_id.to_le_bytes());
+                buf.extend_from_slice(&frame.width.to_le_bytes());
+                buf.extend_from_slice(&frame.height.to_le_bytes());
+                buf.extend_from_slice(&frame.src_width.to_le_bytes());
+                buf.extend_from_slice(&frame.src_height.to_le_bytes());
+                buf.push(u8::from(is_key)); // offset 13: flags (bit 0 = IDR keyframe)
+                buf.extend_from_slice(&annex_b);
+                buf
+            }
         };
         mb.push_frame(packet, is_key).await?;
         Ok(())
@@ -342,6 +355,7 @@ fn parse_ui_binary(buf: &[u8]) -> Option<UiStreamEvent> {
             decode_us: u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
         }),
         0x16 => Some(UiStreamEvent::RequestKeyframe),
+        0x17 => Some(UiStreamEvent::DisableH264),
         _ => None,
     }
 }

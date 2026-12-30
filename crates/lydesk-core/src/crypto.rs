@@ -30,6 +30,8 @@ pub const HANDSHAKE_BUSY: u8 = 4;
 pub struct ClientHello {
     pub client_name: String,
     pub view_only: bool,
+    #[serde(default)]
+    pub supports_h264: bool,
 }
 
 #[derive(Debug, Error)]
@@ -487,6 +489,7 @@ mod tests {
             let hello = ClientHello {
                 client_name: "Laptop".into(),
                 view_only: false,
+                supports_h264: true,
             };
             client_handshake(b, "k7-m4x", Some("secret123"), &hello)
                 .await
@@ -514,6 +517,7 @@ mod tests {
             let hello = ClientHello {
                 client_name: "Attacker".into(),
                 view_only: false,
+                supports_h264: false,
             };
             client_handshake(b, "Z9P2Q", None, &hello).await
         });

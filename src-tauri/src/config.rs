@@ -38,6 +38,8 @@ pub struct AppConfig {
     pub resolution_cap: u16,
     #[serde(default = "default_capture_mode")]
     pub capture_mode: String,
+    #[serde(default = "default_preferred_codec")]
+    pub preferred_codec: String,
     #[serde(default)]
     pub low_ram_mode: bool,
     #[serde(default = "default_true")]
@@ -59,6 +61,9 @@ fn default_res_cap() -> u16 {
     0
 }
 fn default_capture_mode() -> String {
+    "auto".to_string()
+}
+fn default_preferred_codec() -> String {
     "auto".to_string()
 }
 fn default_true() -> bool {
@@ -88,6 +93,7 @@ impl Default for AppConfig {
             default_fps: default_fps(),
             resolution_cap: default_res_cap(),
             capture_mode: default_capture_mode(),
+            preferred_codec: default_preferred_codec(),
             low_ram_mode: false,
             adaptive_quality: true,
             show_remote_cursor: true,
@@ -230,6 +236,7 @@ pub struct PublicConfig {
     pub default_fps: u8,
     pub resolution_cap: u16,
     pub capture_mode: String,
+    pub preferred_codec: String,
     pub low_ram_mode: bool,
     pub adaptive_quality: bool,
     pub show_remote_cursor: bool,
@@ -257,6 +264,7 @@ impl From<&AppConfig> for PublicConfig {
             default_fps: c.default_fps,
             resolution_cap: c.resolution_cap,
             capture_mode: c.capture_mode.clone(),
+            preferred_codec: c.preferred_codec.clone(),
             low_ram_mode: c.low_ram_mode,
             adaptive_quality: c.adaptive_quality,
             show_remote_cursor: c.show_remote_cursor,

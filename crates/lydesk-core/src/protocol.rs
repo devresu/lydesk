@@ -165,6 +165,8 @@ pub struct EncodedTile {
 pub enum FramePayload {
     FullJpeg(Vec<u8>),
     Tiles(Vec<EncodedTile>),
+    /// Low-latency Annex-B H.264 access unit (IDR keyframes always start with SPS + PPS + IDR).
+    H264AnnexB(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +265,12 @@ pub enum Message {
     PrivacyCurtainState {
         active: bool,
         error: Option<String>,
+    },
+    /// Sent by viewer if WebCodecs H.264 decoder cannot decode the stream; host switches seamlessly to LYD1.
+    DisableH264,
+    /// Sent by host when active video codec changes mid-session.
+    CodecChanged {
+        codec_name: String,
     },
 }
 
@@ -433,6 +441,10 @@ impl Message {
                             }
                         }
                     }
+                    FramePayload::H264AnnexB(data) => {
+                        out.push(2);
+                        push_bytes(&mut out, data);
+                    }
                 }
             }
             Message::FrameAck { frame_id, decode_us } => {
@@ -598,6 +610,11 @@ impl Message {
                 out.push(u8::from(*active));
                 push_opt_string(&mut out, error);
             }
+            Message::DisableH264 => out.push(22),
+            Message::CodecChanged { codec_name } => {
+                out.push(23);
+                push_string(&mut out, codec_name);
+            }
         }
         if out.len() > MAX_PACKET_SIZE {
             return Err(ProtocolError::TooLarge(out.len()));
@@ -675,6 +692,7 @@ impl Message {
                         }
                         FramePayload::Tiles(tiles)
                     }
+                    2 => FramePayload::H264AnnexB(r.bytes_u32(MAX_PACKET_SIZE - 64)?),
                     _ => return Err(ProtocolError::InvalidValue("FramePayload", kind)),
                 };
                 Message::VideoFrame(EncodedFrame {
@@ -808,6 +826,10 @@ impl Message {
                 active: r.bool()?,
                 error: r.opt_string(1024)?,
             },
+            22 => Message::DisableH264,
+            23 => Message::CodecChanged {
+                codec_name: r.string(64)?,
+            },
             _ => return Err(ProtocolError::UnknownTag(tag)),
         };
         r.finish()?;
@@ -903,6 +925,21 @@ mod tests {
             Message::PrivacyCurtainState {
                 active: false,
                 error: Some("unsupported".into()),
+            },
+            Message::VideoFrame(EncodedFrame {
+                frame_id: 99,
+                width: 1920,
+                height: 1080,
+                src_width: 1920,
+                src_height: 1080,
+                is_keyframe: true,
+                capture_us: 400,
+                encode_us: 1500,
+                payload: FramePayload::H264AnnexB(vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28]),
+            }),
+            Message::DisableH264,
+            Message::CodecChanged {
+                codec_name: "H.264 GPU".into(),
             },
         ];
         for m in msgs {

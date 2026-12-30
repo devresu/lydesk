@@ -1114,6 +1114,7 @@ mod tests {
         let hello = ClientHello {
             client_name: "RelayViewer".into(),
             view_only: false,
+            supports_h264: true,
         };
         let mut cs = client_handshake(vs, &code, None, &hello).await.unwrap();
         cs.writer.send(&Message::Ping { ts_us: 4242 }).await.unwrap();

@@ -2,6 +2,7 @@ mod capture;
 mod clipboard;
 mod config;
 mod curtain;
+mod h264;
 mod host;
 mod input;
 #[cfg(test)]
@@ -62,6 +63,7 @@ struct SettingsPatch {
     default_fps: Option<u8>,
     resolution_cap: Option<u16>,
     capture_mode: Option<String>,
+    preferred_codec: Option<String>,
     low_ram_mode: Option<bool>,
     adaptive_quality: Option<bool>,
     show_remote_cursor: Option<bool>,
@@ -220,6 +222,11 @@ async fn save_settings(
                 cfg.capture_mode = v;
             }
         }
+        if let Some(v) = patch.preferred_codec {
+            if matches!(v.as_str(), "auto" | "lyd1") {
+                cfg.preferred_codec = v;
+            }
+        }
         if let Some(v) = patch.low_ram_mode {
             cfg.low_ram_mode = v;
         }
@@ -343,10 +350,17 @@ async fn connect_remote(
     passcode: Option<String>,
     direct_code_fallback: Option<String>,
     view_only: bool,
+    supports_h264: Option<bool>,
 ) -> Result<(), String> {
     state
         .viewer
-        .connect(target, passcode, direct_code_fallback, view_only)
+        .connect(
+            target,
+            passcode,
+            direct_code_fallback,
+            view_only,
+            supports_h264.unwrap_or(true),
+        )
         .await
 }
 

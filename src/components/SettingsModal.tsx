@@ -16,6 +16,7 @@ import type {
   CaptureMode,
   HostStatus,
   MemoryStats,
+  PreferredCodec,
   PublicConfig,
   RelayTestResult,
   SettingsPatch,
@@ -68,6 +69,7 @@ export function SettingsModal({
   const [fps, setFps] = useState<TargetFps>(config.default_fps);
   const [resCap, setResCap] = useState<0 | 1920 | 1600 | 1280 | 960>(config.resolution_cap);
   const [captureMode, setCaptureMode] = useState<CaptureMode>(config.capture_mode);
+  const [preferredCodec, setPreferredCodec] = useState<PreferredCodec>(config.preferred_codec);
   const [lowRamMode, setLowRamMode] = useState(config.low_ram_mode);
   const [adaptiveQuality, setAdaptiveQuality] = useState(config.adaptive_quality);
   const [showRemoteCursor, setShowRemoteCursor] = useState(config.show_remote_cursor);
@@ -160,6 +162,7 @@ export function SettingsModal({
         default_fps: fps,
         resolution_cap: resCap,
         capture_mode: captureMode,
+        preferred_codec: preferredCodec,
         low_ram_mode: lowRamMode,
         adaptive_quality: adaptiveQuality,
         show_remote_cursor: showRemoteCursor,
@@ -202,7 +205,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v2.2.0</span>
+            <span>v3.0.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -451,6 +454,29 @@ export function SettingsModal({
                     className={`switch ${lowRamMode ? "on" : ""}`}
                     onClick={() => setLowRamMode((v) => !v)}
                   />
+                </div>
+
+                <div className="setting-row">
+                  <div>
+                    <strong>Video engine</strong>
+                    <small>GPU H.264 (QuickSync/NVENC/AMF) with auto lossless fallback</small>
+                  </div>
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={preferredCodec === "auto" ? "active" : ""}
+                      onClick={() => setPreferredCodec("auto")}
+                    >
+                      Auto GPU H.264
+                    </button>
+                    <button
+                      type="button"
+                      className={preferredCodec === "lyd1" ? "active" : ""}
+                      onClick={() => setPreferredCodec("lyd1")}
+                    >
+                      Lossless Tiles
+                    </button>
+                  </div>
                 </div>
 
                 <div className="setting-row">

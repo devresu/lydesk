@@ -365,10 +365,10 @@ export function ViewerSessionView({
       next === "ultra"
         ? 0
         : next === "low_latency"
-        ? Math.min(defaultCap || 1600, 1600)
+        ? defaultCap
         : next === "bandwidth"
         ? 1280
-        : defaultCap || 1920;
+        : defaultCap;
     await invoke("set_quality", {
       preset: next,
       targetFps: fpsToUse,
@@ -587,6 +587,7 @@ export function ViewerSessionView({
           </div>
           <div className="stats-foot">
             {canvasRes.w > 0 ? `${canvasRes.w}×${canvasRes.h}` : `${stats.width}×${stats.height}`} ·{" "}
+            {stats.codec_name || session.codec_name} ·{" "}
             Cap {targetFps === 0 ? "Max" : `${targetFps} Hz`} · {stats.transport_mode} · Dual cursor ({cursorMode})
             {session.privacy_curtain ? " · Host blanked" : ""}
             {!session.allow_control ? " · View Only" : controlPaused ? " · Paused" : ""}

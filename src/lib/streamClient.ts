@@ -49,6 +49,18 @@ export class StreamClient {
   private frameHeight = 0;
   private static readonly MAX_PENDING_FRAMES = 24;
 
+  // Hardware-accelerated WebCodecs H.264 VideoDecoder state (zero Blob / zero GC churn)
+  private h264Decoder: VideoDecoder | null = null;
+  private h264Codec = "";
+  private h264Width = 0;
+  private h264Height = 0;
+  private awaitingH264Key = true;
+  private h264Retries = 0;
+  private h264Failed = false;
+  private h264Seq = 0;
+  private lastKeyReqAt = 0;
+  private h264PendingMeta = new Map<number, { frameId: number; t0: number }>();
+
   constructor(
     canvas: HTMLCanvasElement,
     onResolution: (w: number, h: number) => void,
@@ -96,6 +108,7 @@ export class StreamClient {
   close(): void {
     this.closed = true;
     this.pendingQueue = [];
+    this.resetH264Decoder();
     if (this.ws) {
       try {
         this.ws.close();
@@ -105,6 +118,154 @@ export class StreamClient {
       this.ws = null;
     }
     this.cursorCache.clear();
+  }
+
+  private resetH264Decoder(): void {
+    if (this.h264Decoder) {
+      try {
+        if (this.h264Decoder.state !== "closed") {
+          this.h264Decoder.close();
+        }
+      } catch {
+        // ignore
+      }
+      this.h264Decoder = null;
+    }
+    this.h264Codec = "";
+    this.h264Width = 0;
+    this.h264Height = 0;
+    this.awaitingH264Key = true;
+    this.h264PendingMeta.clear();
+  }
+
+  private handleH264Error(): void {
+    if (this.closed || this.h264Failed) return;
+    this.resetH264Decoder();
+    if (this.h264Retries === 0) {
+      // First error: retry once with driver-default acceleration before giving up on H.264
+      this.h264Retries = 1;
+      this.sendRequestKeyframe();
+      return;
+    }
+    this.h264Failed = true;
+    this.sendDisableH264();
+  }
+
+  private handleH264Packet(buffer: ArrayBuffer): void {
+    if (this.closed) return;
+    if (this.h264Failed || typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+      if (!this.h264Failed) {
+        this.h264Failed = true;
+        this.sendDisableH264();
+      }
+      return;
+    }
+    const view = new DataView(buffer);
+    const frameId = view.getUint32(1, true);
+    const width = view.getUint16(5, true);
+    const height = view.getUint16(7, true);
+    const isKey = (view.getUint8(13) & 1) !== 0;
+    const payload = new Uint8Array(buffer, 14);
+    if (payload.byteLength === 0) return;
+
+    if (this.awaitingH264Key && !isKey) {
+      const now = performance.now();
+      if (now - this.lastKeyReqAt > 350) {
+        this.lastKeyReqAt = now;
+        this.sendRequestKeyframe();
+      }
+      return;
+    }
+
+    if (isKey) {
+      const codec = extractSpsCodecString(payload) ?? "avc1.64002a";
+      const needReconfig =
+        !this.h264Decoder ||
+        this.h264Decoder.state === "closed" ||
+        this.h264Codec !== codec ||
+        this.h264Width !== width ||
+        this.h264Height !== height;
+
+      if (needReconfig) {
+        this.resetH264Decoder();
+        const accel: HardwareAcceleration =
+          this.h264Retries === 0 ? "prefer-hardware" : "no-preference";
+        try {
+          const dec = new VideoDecoder({
+            output: (frame: VideoFrame) => {
+              try {
+                if (!this.closed) {
+                  const dw = frame.displayWidth || width;
+                  const dh = frame.displayHeight || height;
+                  this.ensureSize(dw, dh);
+                  this.ctx.drawImage(frame, 0, 0, dw, dh);
+                }
+                const meta = this.h264PendingMeta.get(frame.timestamp);
+                if (meta) {
+                  this.h264PendingMeta.delete(frame.timestamp);
+                  const decUs = Math.max(50, Math.round((performance.now() - meta.t0) * 1000));
+                  this.sendFrameAck(meta.frameId, decUs);
+                }
+              } finally {
+                frame.close();
+              }
+            },
+            error: () => {
+              this.handleH264Error();
+            },
+          });
+          dec.configure({
+            codec,
+            codedWidth: width,
+            codedHeight: height,
+            hardwareAcceleration: accel,
+            optimizeForLatency: true,
+          });
+          this.h264Decoder = dec;
+          this.h264Codec = codec;
+          this.h264Width = width;
+          this.h264Height = height;
+        } catch {
+          this.handleH264Error();
+          return;
+        }
+      }
+      this.awaitingH264Key = false;
+    }
+
+    if (!this.h264Decoder || this.h264Decoder.state !== "configured") {
+      this.awaitingH264Key = true;
+      this.sendRequestKeyframe();
+      return;
+    }
+
+    // Backpressure guard: if GPU decoder queue backs up deeply, jump cleanly to next IDR keyframe
+    if (!isKey && this.h264Decoder.decodeQueueSize > 8) {
+      this.awaitingH264Key = true;
+      const now = performance.now();
+      if (now - this.lastKeyReqAt > 300) {
+        this.lastKeyReqAt = now;
+        this.sendRequestKeyframe();
+      }
+      return;
+    }
+
+    const ts = ++this.h264Seq * 16_666;
+    if (this.h264PendingMeta.size > 64) {
+      this.h264PendingMeta.clear();
+    }
+    this.h264PendingMeta.set(ts, { frameId, t0: performance.now() });
+
+    try {
+      const chunk = new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp: ts,
+        data: payload,
+      });
+      this.h264Decoder.decode(chunk);
+    } catch {
+      this.handleH264Error();
+    }
   }
 
   private ensureSize(w: number, h: number): void {
@@ -123,8 +284,15 @@ export class StreamClient {
     const tag = view.getUint8(0);
 
     if (tag === 0x04) {
+      this.resetH264Decoder();
+      this.pendingQueue = [];
       this.ctx.fillStyle = "#09090b";
       this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+      return;
+    }
+
+    if (tag === 0x05 && buffer.byteLength > 14) {
+      this.handleH264Packet(buffer);
       return;
     }
 
@@ -388,6 +556,12 @@ export class StreamClient {
     this.sendRaw(buf);
   }
 
+  sendDisableH264(): void {
+    const buf = new ArrayBuffer(1);
+    new Uint8Array(buf)[0] = 0x17;
+    this.sendRaw(buf);
+  }
+
   sendFrameAck(frameId: number, decodeUs: number): void {
     const buf = new ArrayBuffer(9);
     const v = new DataView(buf);
@@ -442,6 +616,32 @@ export class StreamClient {
     new Uint8Array(buf)[0] = 0x14;
     this.sendRaw(buf);
   }
+}
+
+/** Extracts exact WebCodecs `avc1.PPCCLL` codec string from an Annex-B H.264 SPS NAL unit. */
+function extractSpsCodecString(data: Uint8Array): string | null {
+  const len = data.byteLength;
+  for (let i = 0; i + 4 < len; i++) {
+    if (data[i] === 0 && data[i + 1] === 0) {
+      let body = -1;
+      if (data[i + 2] === 1) {
+        body = i + 3;
+      } else if (data[i + 2] === 0 && data[i + 3] === 1) {
+        body = i + 4;
+      }
+      if (body >= 0 && body + 3 < len) {
+        const nalType = data[body] & 0x1f;
+        if (nalType === 7) {
+          const p = data[body + 1].toString(16).padStart(2, "0");
+          const c = data[body + 2].toString(16).padStart(2, "0");
+          const l = data[body + 3].toString(16).padStart(2, "0");
+          return `avc1.${p}${c}${l}`;
+        }
+        i = body;
+      }
+    }
+  }
+  return null;
 }
 
 /** Maps DOM KeyboardEvent.code to Windows Virtual-Key + extended flag. */

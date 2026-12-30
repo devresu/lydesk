@@ -511,6 +511,7 @@ mod tests {
         let hello = ClientHello {
             client_name: "LiveTestViewer".into(),
             view_only: false,
+            supports_h264: true,
         };
         let mut cs = tokio::time::timeout(
             Duration::from_secs(10),

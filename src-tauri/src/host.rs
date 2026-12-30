@@ -1021,6 +1021,12 @@ impl HostRuntime {
         }
         let active_mon_idx = 0u16;
         let elevated_warning = !is_process_elevated();
+        let try_h264 = client.supports_h264 && cfg_snapshot.preferred_codec != "lyd1";
+        let init_codec_label = if try_h264 {
+            "H.264 GPU"
+        } else {
+            "LYD1 Hybrid (LZ4+JPEG)"
+        };
 
         if writer
             .send(&Message::SessionAccepted {
@@ -1030,7 +1036,7 @@ impl HostRuntime {
                 allow_clipboard: cfg_snapshot.default_allow_clipboard,
                 allow_files: cfg_snapshot.default_allow_files,
                 host_name: cfg_snapshot.device_name.clone(),
-                codec_name: "LYD1 Hybrid (LZ4+JPEG)".into(),
+                codec_name: init_codec_label.into(),
                 elevated_warning,
             })
             .await
@@ -1094,17 +1100,19 @@ impl HostRuntime {
         let mon_state = Arc::new(RwLock::new((active_mon_idx, monitors.clone())));
         let quality_state = Arc::new(RwLock::new((init_preset, init_fps, init_cap)));
         let force_keyframe = Arc::new(AtomicBool::new(true));
+        let h264_disabled = Arc::new(AtomicBool::new(!try_h264));
         let in_flight = Arc::new(AtomicU32::new(0));
         let last_ack_time = Arc::new(Mutex::new(Instant::now()));
         let frame_sent_at: Arc<Mutex<VecDeque<(u32, Instant)>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(16)));
         let rtt_us = Arc::new(AtomicU32::new(8_000));
 
-        // Spawn dedicated OS capture + encode thread (keeps DXGI COM thread-local & fast!)
+        // Spawn dedicated OS capture + encode thread (keeps DXGI COM & MF GPU MFT thread-local!)
         let cap_stop = disconnect.clone();
         let cap_mon = mon_state.clone();
         let cap_q = quality_state.clone();
         let cap_kf = force_keyframe.clone();
+        let cap_h264_disabled = h264_disabled.clone();
         let cap_inflight = in_flight.clone();
         let cap_rtt_us = rtt_us.clone();
         let cap_queue = frame_queue.clone();
@@ -1131,6 +1139,39 @@ impl HostRuntime {
                     1_000_000 / init_fps as u32
                 };
                 encoder.set_target_budget_us(init_budget_us);
+
+                // Initialize Windows Hardware GPU H.264 MFT if viewer supports WebCodecs H.264
+                let mut h264_enc: Option<crate::h264::MfH264Encoder> = None;
+                let mut active_codec_label = init_codec_label.to_string();
+                if !cap_h264_disabled.load(Ordering::Acquire) {
+                    match crate::h264::MfH264Encoder::new(
+                        initial_mon.width,
+                        initial_mon.height,
+                        init_preset,
+                        init_fps,
+                        init_cap,
+                    ) {
+                        Ok(enc) => {
+                            let label = enc.backend_name().to_string();
+                            if label != active_codec_label {
+                                active_codec_label = label.clone();
+                                let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                    codec_name: label,
+                                });
+                            }
+                            h264_enc = Some(enc);
+                        }
+                        Err(e) => {
+                            warn!("H.264 GPU encoder unavailable ({e}); falling back to LYD1 Hybrid");
+                            cap_h264_disabled.store(true, Ordering::SeqCst);
+                            active_codec_label = "LYD1 Hybrid (LZ4+JPEG)".to_string();
+                            let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                codec_name: active_codec_label.clone(),
+                            });
+                        }
+                    }
+                }
+
                 let mut last_q = (init_preset, init_fps, init_cap);
                 let mut last_backend = "";
                 let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
@@ -1152,12 +1193,28 @@ impl HostRuntime {
                         });
                     }
 
+                    // Honor runtime fallback if viewer reported WebCodecs H.264 failure
+                    if h264_enc.is_some() && cap_h264_disabled.load(Ordering::Acquire) {
+                        if let Some(mut old) = h264_enc.take() {
+                            old.release_buffers();
+                        }
+                        encoder.force_reset();
+                        cap_kf.store(true, Ordering::SeqCst);
+                        active_codec_label = "LYD1 Hybrid (LZ4+JPEG)".to_string();
+                        let _ = cap_out_tx.try_send(Message::CodecChanged {
+                            codec_name: active_codec_label.clone(),
+                        });
+                    }
+
                     // Apply monitor switch if requested
                     let (req_idx, req_list) = cap_mon.blocking_read().clone();
                     if req_idx != active_idx {
                         if let Some(m) = req_list.iter().find(|m| m.index == req_idx) {
                             capturer.set_monitor(m.clone());
                             encoder.force_reset();
+                            if let Some(ref mut h) = h264_enc {
+                                h.force_reset();
+                            }
                             active_idx = req_idx;
                             cap_kf.store(true, Ordering::SeqCst);
                         }
@@ -1173,6 +1230,9 @@ impl HostRuntime {
                             1_000_000 / cur_q.1 as u32
                         };
                         encoder.set_target_budget_us(budget_us);
+                        if let Some(ref mut h) = h264_enc {
+                            h.set_quality(cur_q.0, cur_q.1, cur_q.2);
+                        }
                         last_q = cur_q;
                         cap_kf.store(true, Ordering::SeqCst);
                     }
@@ -1237,7 +1297,7 @@ impl HostRuntime {
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
                         if uncapped {
-                            4
+                            2
                         } else {
                             (frame_interval.as_millis() as u32).clamp(1, 8)
                         }
@@ -1248,17 +1308,65 @@ impl HostRuntime {
 
                     match capturer.capture_frame_ex(wait_ms, force) {
                         Ok(Some(captured)) => {
-                            let enc_res = encoder.encode_bgra(
-                                captured.bgra,
-                                captured.width,
-                                captured.height,
-                                captured.dirty_rects.as_deref(),
-                                force,
-                                captured.capture_us,
-                            );
-                            if let Ok(Some(encoded)) = enc_res {
-                                // Ordered FIFO delta queue (never silently overwrites a delta tile!):
-                                // - Full/keyframe safely clears older queued frames for instant catch-up.
+                            let encoded_opt = if let Some(ref mut h264) = h264_enc {
+                                match h264.encode_bgra(
+                                    captured.bgra,
+                                    captured.width,
+                                    captured.height,
+                                    captured.dirty_rects.as_deref(),
+                                    force,
+                                    captured.capture_us,
+                                ) {
+                                    Ok(opt) => {
+                                        if h264.backend_name() != active_codec_label {
+                                            active_codec_label = h264.backend_name().to_string();
+                                            let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                                codec_name: active_codec_label.clone(),
+                                            });
+                                        }
+                                        opt
+                                    }
+                                    Err(e) => {
+                                        warn!("H.264 runtime encode error ({e}); switching seamlessly to LYD1 Hybrid");
+                                        if let Some(mut old) = h264_enc.take() {
+                                            old.release_buffers();
+                                        }
+                                        cap_h264_disabled.store(true, Ordering::SeqCst);
+                                        encoder.force_reset();
+                                        active_codec_label = "LYD1 Hybrid (LZ4+JPEG)".to_string();
+                                        let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                            codec_name: active_codec_label.clone(),
+                                        });
+                                        encoder
+                                            .encode_bgra(
+                                                captured.bgra,
+                                                captured.width,
+                                                captured.height,
+                                                None,
+                                                true,
+                                                captured.capture_us,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                    }
+                                }
+                            } else {
+                                encoder
+                                    .encode_bgra(
+                                        captured.bgra,
+                                        captured.width,
+                                        captured.height,
+                                        captured.dirty_rects.as_deref(),
+                                        force,
+                                        captured.capture_us,
+                                    )
+                                    .ok()
+                                    .flatten()
+                            };
+
+                            if let Some(encoded) = encoded_opt {
+                                // Ordered FIFO delta queue (never silently overwrites a delta tile or P-frame!):
+                                // - Full/IDR keyframe safely clears older queued frames for instant catch-up.
                                 // - Rare overflow past 24 drops queue and immediately forces a healing keyframe.
                                 const MAX_FRAME_QUEUE: usize = 24;
                                 let is_key = encoded.is_keyframe;
@@ -1309,6 +1417,9 @@ impl HostRuntime {
                             std::thread::sleep(frame_interval - spent);
                         }
                     }
+                }
+                if let Some(mut h) = h264_enc {
+                    h.release_buffers();
                 }
                 encoder.release_buffers();
                 drop(capturer);
@@ -1496,6 +1607,11 @@ impl HostRuntime {
                     }
                 }
                 Message::RequestKeyframe => {
+                    force_keyframe.store(true, Ordering::SeqCst);
+                }
+                Message::DisableH264 => {
+                    warn!("Viewer requested fallback from H.264 to LYD1 Hybrid");
+                    h264_disabled.store(true, Ordering::SeqCst);
                     force_keyframe.store(true, Ordering::SeqCst);
                 }
                 Message::SelectMonitor { index } => {

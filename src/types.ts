@@ -7,6 +7,7 @@ export interface RecentConnection {
 
 export type StreamPreset = "low_latency" | "balanced" | "ultra" | "bandwidth";
 export type CaptureMode = "auto" | "gdi";
+export type PreferredCodec = "auto" | "lyd1";
 export type TargetFps = 0 | 30 | 60 | 90 | 120 | 144 | 240;
 
 export interface PublicConfig {
@@ -27,6 +28,7 @@ export interface PublicConfig {
   default_fps: TargetFps;
   resolution_cap: 0 | 1920 | 1600 | 1280 | 960;
   capture_mode: CaptureMode;
+  preferred_codec: PreferredCodec;
   low_ram_mode: boolean;
   adaptive_quality: boolean;
   show_remote_cursor: boolean;
@@ -201,6 +203,7 @@ export interface SettingsPatch {
   default_fps?: TargetFps;
   resolution_cap?: 0 | 1920 | 1600 | 1280 | 960;
   capture_mode?: CaptureMode;
+  preferred_codec?: PreferredCodec;
   low_ram_mode?: boolean;
   adaptive_quality?: boolean;
   show_remote_cursor?: boolean;
