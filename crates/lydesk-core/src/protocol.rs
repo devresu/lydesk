@@ -28,47 +28,65 @@ pub enum ProtocolError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum QualityPreset {
-    Ultra = 0,
+    HighQuality = 0,
     Balanced = 1,
-    Bandwidth = 2,
-    LowLatency = 3,
+    Fastest = 2,
+    Fast = 3,
 }
 
 impl QualityPreset {
     pub fn from_u8(v: u8) -> Result<Self, ProtocolError> {
         match v {
-            0 => Ok(Self::Ultra),
+            0 => Ok(Self::HighQuality),
             1 => Ok(Self::Balanced),
-            2 => Ok(Self::Bandwidth),
-            3 => Ok(Self::LowLatency),
+            2 => Ok(Self::Fastest),
+            3 => Ok(Self::Fast),
             _ => Err(ProtocolError::InvalidValue("QualityPreset", v)),
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Self {
+        match s {
+            "fastest" | "bandwidth" => Self::Fastest,
+            "fast" | "low_latency" => Self::Fast,
+            "high_quality" | "ultra" => Self::HighQuality,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Fastest => "fastest",
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::HighQuality => "high_quality",
         }
     }
 
     pub fn jpeg_quality(self) -> u8 {
         match self {
-            Self::Ultra => 86,
-            Self::Balanced => 74,
-            Self::Bandwidth => 52,
-            Self::LowLatency => 64,
+            Self::HighQuality => 94,
+            Self::Balanced => 86,
+            Self::Fast => 78,
+            Self::Fastest => 68,
         }
     }
 
     pub fn default_fps(self) -> u8 {
         match self {
-            Self::Ultra => 60,
-            Self::Balanced => 60,
-            Self::Bandwidth => 30,
-            Self::LowLatency => 60,
+            Self::Fastest => 0,
+            Self::Fast => 144,
+            Self::Balanced => 120,
+            Self::HighQuality => 120,
         }
     }
 
     pub fn default_max_width(self) -> u16 {
         match self {
-            Self::Ultra => 0,
-            Self::Balanced => 1920,
-            Self::Bandwidth => 1280,
-            Self::LowLatency => 1600,
+            Self::Fastest => 1600,
+            Self::Fast => 0,
+            Self::Balanced => 0,
+            Self::HighQuality => 0,
         }
     }
 }

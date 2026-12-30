@@ -205,6 +205,7 @@ pub struct EncryptedWriter<W> {
     writer: W,
     cipher: ChaCha20Poly1305,
     nonce: u64,
+    wire_buf: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
@@ -213,6 +214,7 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
             writer,
             cipher: ChaCha20Poly1305::new((&key).into()),
             nonce: 0,
+            wire_buf: Vec::with_capacity(64 * 1024),
         }
     }
 
@@ -228,8 +230,13 @@ impl<W: AsyncWrite + Unpin> EncryptedWriter<W> {
             .encrypt(&nonce, pt.as_ref())
             .map_err(|_| CryptoError::Encrypt)?;
         let len = ct.len() as u32;
-        self.writer.write_all(&len.to_le_bytes()).await?;
-        self.writer.write_all(&ct).await?;
+        // Combine 4-byte length prefix + ciphertext into ONE single atomic write syscall
+        // so TCP/QUIC never emits split 4-byte packets or triggers Delayed ACK latency!
+        self.wire_buf.clear();
+        self.wire_buf.reserve(4 + ct.len());
+        self.wire_buf.extend_from_slice(&len.to_le_bytes());
+        self.wire_buf.extend_from_slice(&ct);
+        self.writer.write_all(&self.wire_buf).await?;
         self.writer.flush().await?;
         Ok(())
     }

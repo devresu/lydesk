@@ -5,19 +5,21 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const MAX_RELAY_CTRL_BYTES: usize = 16 * 1024;
-/// 4 MB TCP socket buffers sustain uncapped high-FPS streaming across high-RTT WAN links (BDP).
-pub const RELAY_TCP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// 8 MB TCP socket buffers saturate high-bitrate, high-FPS streams across cross-country WAN links.
+pub const RELAY_TCP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_RELAY_HEALTH_PORT: u16 = 47923;
 
-/// Tunes a TCP stream for low-latency, high-throughput 60 FPS remote desktop streaming.
+/// Tunes a TCP stream for minimal ping and maximum throughput during remote desktop streaming.
 pub fn tune_tcp_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
     let _ = sock.set_send_buffer_size(RELAY_TCP_BUFFER_BYTES);
     let _ = sock.set_recv_buffer_size(RELAY_TCP_BUFFER_BYTES);
+    // Mark interactive low-latency traffic with DSCP EF (0xB8 = 46 << 2) for QoS prioritization
+    let _ = sock.set_tos(0xB8);
     let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
     let _ = sock.set_tcp_keepalive(&keepalive);
 }
 
@@ -111,8 +113,10 @@ pub async fn write_ctrl<W: AsyncWrite + Unpin>(
             "relay control message too large",
         ));
     }
-    writer.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
-    writer.write_all(&bytes).await?;
+    let mut wire = Vec::with_capacity(4 + bytes.len());
+    wire.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    wire.extend_from_slice(&bytes);
+    writer.write_all(&wire).await?;
     writer.flush().await
 }
 

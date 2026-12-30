@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, Mutex, Semaphore};
 use tracing::{info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const RELAY_COPY_BUF_BYTES: usize = 128 * 1024;
+const RELAY_COPY_BUF_BYTES: usize = 256 * 1024;
 const HOST_TTL: Duration = Duration::from_secs(90);
 const BRIDGE_TTL: Duration = Duration::from_secs(30);
 const BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -170,11 +170,11 @@ fn parse_config() -> Result<RelayConfig, String> {
     let mut max_conns = std::env::var("LYDESK_RELAY_MAX_CONNS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1024usize);
+        .unwrap_or(4096usize);
     let mut max_hosts = std::env::var("LYDESK_RELAY_MAX_HOSTS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(10_000usize);
+        .unwrap_or(25_000usize);
     let mut max_hosts_per_ip = std::env::var("LYDESK_RELAY_MAX_PER_IP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -898,30 +898,19 @@ async fn handle_connection(
                 let ready = RelayMessage::BridgeReady {
                     bridge_id: bridge_id.clone(),
                 };
-                if let (Ok(()), Ok(())) = (
-                    write_ctrl(&mut a, &ready).await,
-                    write_ctrl(&mut b, &ready).await,
-                ) {
+                // Send BridgeReady to BOTH peers simultaneously (shaves 1 full RTT off connect!)
+                let (ra, rb) = tokio::join!(write_ctrl(&mut a, &ready), write_ctrl(&mut b, &ready));
+                if ra.is_ok() && rb.is_ok() {
                     tune_tcp_socket(&a);
                     tune_tcp_socket(&b);
                     app.metrics.active_bridges.fetch_add(1, Ordering::Relaxed);
                     app.metrics.total_sessions.fetch_add(1, Ordering::Relaxed);
                     info!("bridging encrypted session id={bridge_id}");
 
-                    let relayed = tokio::time::timeout(
-                        BRIDGE_IDLE_TIMEOUT,
-                        tokio::io::copy_bidirectional_with_sizes(
-                            &mut a,
-                            &mut b,
-                            RELAY_COPY_BUF_BYTES,
-                            RELAY_COPY_BUF_BYTES,
-                        ),
-                    )
-                    .await;
+                    let total = relay_bidirectional_idle_watched(a, b, BRIDGE_IDLE_TIMEOUT).await;
 
                     app.metrics.active_bridges.fetch_sub(1, Ordering::Relaxed);
-                    if let Ok(Ok((ab, ba))) = relayed {
-                        let total = ab.saturating_add(ba);
+                    if total > 0 {
                         app.metrics
                             .total_bytes_relayed
                             .fetch_add(total, Ordering::Relaxed);
@@ -939,6 +928,89 @@ async fn handle_connection(
             "unexpected initial relay message",
         )),
     }
+}
+
+/// High-throughput 256 KB bidirectional encrypted byte relay with a TRUE idle watchdog:
+/// active streaming sessions stay connected indefinitely, while truly dead/idle bridges
+/// (0 bytes in either direction for `idle_timeout`) are cleanly reaped.
+async fn relay_bidirectional_idle_watched(
+    a: TcpStream,
+    b: TcpStream,
+    idle_timeout: Duration,
+) -> u64 {
+    let origin = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let (mut ar, mut aw) = a.into_split();
+    let (mut br, mut bw) = b.into_split();
+
+    let act1 = last_activity_ms.clone();
+    let mut ab_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; RELAY_COPY_BUF_BYTES];
+        let mut total = 0u64;
+        loop {
+            match ar.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    act1.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if bw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                }
+            }
+        }
+        let _ = bw.shutdown().await;
+        total
+    });
+
+    let act2 = last_activity_ms.clone();
+    let mut ba_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; RELAY_COPY_BUF_BYTES];
+        let mut total = 0u64;
+        loop {
+            match br.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    act2.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if aw.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    total = total.saturating_add(n as u64);
+                }
+            }
+        }
+        let _ = aw.shutdown().await;
+        total
+    });
+
+    let idle_limit_ms = idle_timeout.as_millis() as u64;
+    let mut watchdog = tokio::time::interval(Duration::from_secs(10));
+    let mut sum = 0u64;
+
+    loop {
+        tokio::select! {
+            res = &mut ab_task => {
+                if let Ok(n) = res { sum = sum.saturating_add(n); }
+                ba_task.abort();
+                break;
+            }
+            res = &mut ba_task => {
+                if let Ok(n) = res { sum = sum.saturating_add(n); }
+                ab_task.abort();
+                break;
+            }
+            _ = watchdog.tick() => {
+                let now_ms = origin.elapsed().as_millis() as u64;
+                let last = last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last) >= idle_limit_ms {
+                    ab_task.abort();
+                    ba_task.abort();
+                    break;
+                }
+            }
+        }
+    }
+    sum
 }
 
 #[cfg(test)]

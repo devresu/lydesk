@@ -284,8 +284,8 @@ export function ViewerSessionView({
     if (!canSendInput) return;
     const now = performance.now();
     lastLocalMoveAtRef.current = now;
-    // Coalesce outgoing network mouse packets to ~250 Hz (4 ms) for silky high-Hz cursor tracking
-    if (now - lastSentMoveAtRef.current < 4) return;
+    // Coalesce outgoing network mouse packets to ~500 Hz (2 ms) for zero-lag cursor tracking
+    if (now - lastSentMoveAtRef.current < 2) return;
     const c = normalizedCoords(e.clientX, e.clientY);
     if (!c) return;
     const prev = lastSentCoordsRef.current;
@@ -358,25 +358,28 @@ export function ViewerSessionView({
   }
 
   async function handleQualityChange(next: StreamPreset, nextFps?: TargetFps) {
-    const fpsToUse: TargetFps = nextFps ?? (next === "bandwidth" ? 30 : targetFps);
+    const fpsToUse: TargetFps = nextFps ?? targetFps;
     setPreset(next);
     setTargetFps(fpsToUse);
     const maxWidth =
-      next === "ultra"
-        ? 0
-        : next === "low_latency"
-        ? defaultCap
-        : next === "bandwidth"
-        ? 1280
+      next === "fastest"
+        ? defaultCap > 0
+          ? Math.min(defaultCap, 1600)
+          : 1600
         : defaultCap;
     await invoke("set_quality", {
       preset: next,
       targetFps: fpsToUse,
       maxWidth,
     });
-    const label = next === "low_latency" ? "Fast" : next;
+    const labelMap: Record<StreamPreset, string> = {
+      fastest: "Fastest",
+      fast: "Fast",
+      balanced: "Balanced",
+      high_quality: "High Quality",
+    };
     const fpsLabel = fpsToUse === 0 ? "Max Hz" : `${fpsToUse} FPS`;
-    flashToast(`Stream: ${label} · ${fpsLabel}`);
+    flashToast(`Plan: ${labelMap[next]} · ${fpsLabel}`);
   }
 
   async function handleMonitorChange(idx: number) {
@@ -869,12 +872,12 @@ export function ViewerSessionView({
           className="dock-select"
           value={preset}
           onChange={(e) => void handleQualityChange(e.target.value as StreamPreset)}
-          title="Stream quality preset"
+          title="Stream plan (Fastest / Fast / Balanced / High Quality)"
         >
-          <option value="low_latency">Fast</option>
+          <option value="fastest">Fastest</option>
+          <option value="fast">Fast</option>
           <option value="balanced">Balanced</option>
-          <option value="ultra">Ultra</option>
-          <option value="bandwidth">Saver</option>
+          <option value="high_quality">High Quality</option>
         </select>
 
         <select

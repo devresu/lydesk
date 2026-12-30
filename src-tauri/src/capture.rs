@@ -23,6 +23,21 @@ pub struct CapturedCursor {
 }
 
 #[cfg(windows)]
+pub enum DxgiGpuFrame {
+    /// Zero-copy GPU VRAM BGRA texture ready for direct D3D11 VideoProcessor -> H.264 encode.
+    Texture {
+        tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        width: u16,
+        height: u16,
+        capture_us: u32,
+    },
+    /// Desktop did not visually change since last frame (0 B/s idle).
+    Unchanged,
+    /// DXGI unavailable or needs initial GDI seed frame.
+    FallbackToCpu,
+}
+
+#[cfg(windows)]
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
@@ -32,9 +47,10 @@ mod win_impl {
     use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+        D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
@@ -51,10 +67,19 @@ mod win_impl {
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, ICONINFO,
     };
+
+    pub fn boost_capture_thread_priority() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
 
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 
@@ -160,10 +185,12 @@ mod win_impl {
     }
 
     struct DuplSession {
-        _device: ID3D11Device,
+        device: ID3D11Device,
         context: ID3D11DeviceContext,
         dupl: IDXGIOutputDuplication,
         staging: ID3D11Texture2D,
+        last_gpu_bgra: ID3D11Texture2D,
+        has_last_gpu: bool,
         width: u32,
         height: u32,
         rect_buf: Vec<u8>,
@@ -205,22 +232,38 @@ mod win_impl {
                         let mut device: Option<ID3D11Device> = None;
                         let mut context: Option<ID3D11DeviceContext> = None;
                         let mut feature_level = D3D_FEATURE_LEVEL_11_0;
-                        let res = D3D11CreateDevice(
+                        let mut res = D3D11CreateDevice(
                             &adapter,
                             D3D_DRIVER_TYPE_UNKNOWN,
                             HMODULE::default(),
-                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                             None,
                             D3D11_SDK_VERSION,
                             Some(&mut device),
                             Some(&mut feature_level),
                             Some(&mut context),
                         );
+                        if res.is_err() {
+                            res = D3D11CreateDevice(
+                                &adapter,
+                                D3D_DRIVER_TYPE_UNKNOWN,
+                                HMODULE::default(),
+                                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                None,
+                                D3D11_SDK_VERSION,
+                                Some(&mut device),
+                                Some(&mut feature_level),
+                                Some(&mut context),
+                            );
+                        }
                         if let Err(e) = res {
                             return Err(format!("D3D11CreateDevice failed: {e}"));
                         }
                         let device = device.ok_or("D3D11 device missing")?;
                         let context = context.ok_or("D3D11 context missing")?;
+                        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                            let _ = mt.SetMultithreadProtected(true);
+                        }
 
                         let output1: IDXGIOutput1 = output
                             .cast()
@@ -253,11 +296,35 @@ mod win_impl {
                             .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
                         let staging = staging.ok_or("Staging texture missing")?;
 
+                        // GPU VRAM copy texture so H.264 encodes zero-copy without holding DXGI ReleaseFrame
+                        let gpu_bgra_desc = D3D11_TEXTURE2D_DESC {
+                            Width: width,
+                            Height: height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: 0,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        let mut last_gpu_bgra: Option<ID3D11Texture2D> = None;
+                        device
+                            .CreateTexture2D(&gpu_bgra_desc, None, Some(&mut last_gpu_bgra))
+                            .map_err(|e| format!("CreateTexture2D gpu_bgra failed: {e}"))?;
+                        let last_gpu_bgra = last_gpu_bgra.ok_or("GPU BGRA texture missing")?;
+
                         return Ok(Self {
-                            _device: device,
+                            device,
                             context,
                             dupl,
                             staging,
+                            last_gpu_bgra,
+                            has_last_gpu: false,
                             width,
                             height,
                             rect_buf: vec![0u8; 64 * size_of::<RECT>()],
@@ -265,6 +332,58 @@ mod win_impl {
                     }
                 }
                 Err("Monitor not found on DXGI adapters".into())
+            }
+        }
+
+        /// Zero-copy GPU VRAM capture: copies DXGI desktop texture inside VRAM (`~0.08 ms`)
+        /// and immediately releases DXGI frame so DWM never stalls and CPU reads 0 bytes!
+        fn capture_gpu_only(
+            &mut self,
+            timeout_ms: u32,
+            force_keyframe: bool,
+        ) -> Result<Option<(ID3D11Texture2D, u32)>, DxgiFailure> {
+            let t0 = Instant::now();
+            unsafe {
+                let mut info: DXGI_OUTDUPL_FRAME_INFO = zeroed();
+                let mut resource = None;
+                let hr = self
+                    .dupl
+                    .AcquireNextFrame(timeout_ms, &mut info, &mut resource);
+                if let Err(e) = hr {
+                    if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                        if force_keyframe && self.has_last_gpu {
+                            let cap_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                            return Ok(Some((self.last_gpu_bgra.clone(), cap_us)));
+                        }
+                        return Ok(None);
+                    }
+                    if e.code() == DXGI_ERROR_ACCESS_LOST {
+                        return Err(DxgiFailure::AccessLost);
+                    }
+                    return Err(DxgiFailure::Other(format!("AcquireNextFrame: {e}")));
+                }
+
+                let _guard = FrameReleaseGuard(&self.dupl);
+
+                if info.LastPresentTime == 0 {
+                    if force_keyframe && self.has_last_gpu {
+                        let cap_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                        return Ok(Some((self.last_gpu_bgra.clone(), cap_us)));
+                    }
+                    return Ok(None);
+                }
+
+                let Some(res) = resource else {
+                    return Ok(None);
+                };
+                let tex: ID3D11Texture2D = res
+                    .cast()
+                    .map_err(|e| DxgiFailure::Other(format!("Texture2D cast: {e}")))?;
+
+                self.context.CopyResource(&self.last_gpu_bgra, &tex);
+                self.has_last_gpu = true;
+                let capture_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                Ok(Some((self.last_gpu_bgra.clone(), capture_us)))
             }
         }
 
@@ -613,6 +732,63 @@ mod win_impl {
             }
         }
 
+        /// Returns shared references to DXGI's D3D11 device & context for zero-copy GPU H.264 encode.
+        pub fn shared_d3d11(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+            self.dxgi
+                .as_ref()
+                .map(|d| (d.device.clone(), d.context.clone()))
+        }
+
+        /// Attempts a pure zero-copy GPU VRAM capture via DXGI Desktop Duplication.
+        pub fn capture_dxgi_gpu_frame(
+            &mut self,
+            timeout_ms: u32,
+            force_keyframe: bool,
+        ) -> DxgiGpuFrame {
+            if !self.force_gdi && self.dxgi.is_none() {
+                if self.dxgi_backoff == 0 {
+                    if let Ok(session) = DuplSession::create_for_monitor(&self.monitor) {
+                        self.dxgi = Some(session);
+                        self.gdi = None;
+                        self.need_first_frame = true;
+                    } else {
+                        self.dxgi_backoff = 90;
+                    }
+                } else {
+                    self.dxgi_backoff -= 1;
+                }
+            }
+
+            let Some(ref mut dxgi) = self.dxgi else {
+                return DxgiGpuFrame::FallbackToCpu;
+            };
+
+            let need_frame = self.need_first_frame || force_keyframe;
+            match dxgi.capture_gpu_only(timeout_ms, need_frame) {
+                Ok(Some((tex, capture_us))) => {
+                    self.need_first_frame = false;
+                    DxgiGpuFrame::Texture {
+                        tex,
+                        width: dxgi.width as u16,
+                        height: dxgi.height as u16,
+                        capture_us,
+                    }
+                }
+                Ok(None) => {
+                    if need_frame {
+                        DxgiGpuFrame::FallbackToCpu
+                    } else {
+                        DxgiGpuFrame::Unchanged
+                    }
+                }
+                Err(DxgiFailure::AccessLost) | Err(DxgiFailure::Other(_)) => {
+                    self.dxgi = None;
+                    self.dxgi_backoff = 45;
+                    DxgiGpuFrame::FallbackToCpu
+                }
+            }
+        }
+
         #[cfg(test)]
         pub fn capture_frame(
             &mut self,
@@ -831,7 +1007,13 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{enumerate_monitors, is_process_elevated, HighResTimerGuard, ScreenCapturer};
+pub use win_impl::{
+    boost_capture_thread_priority, enumerate_monitors, is_process_elevated, HighResTimerGuard,
+    ScreenCapturer,
+};
+
+#[cfg(not(windows))]
+pub fn boost_capture_thread_priority() {}
 
 #[cfg(not(windows))]
 pub struct HighResTimerGuard;

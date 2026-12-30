@@ -271,18 +271,17 @@ impl ViewerRuntime {
         self.local_stream.set_input_sink(Some(ui_tx)).await;
 
         // Request initial keyframe & user's saved quality/FPS/resolution defaults
-        let init_preset = match cfg.default_preset.as_str() {
-            "ultra" => QualityPreset::Ultra,
-            "bandwidth" => QualityPreset::Bandwidth,
-            "low_latency" => QualityPreset::LowLatency,
-            _ => QualityPreset::Balanced,
-        };
+        let init_preset = QualityPreset::parse_str(&cfg.default_preset);
         let init_fps = if cfg.default_fps == 0 {
             0
         } else {
             cfg.default_fps.clamp(15, 240)
         };
-        let init_cap = cfg.resolution_cap;
+        let init_cap = if cfg.resolution_cap == 0 {
+            init_preset.default_max_width()
+        } else {
+            cfg.resolution_cap
+        };
         let low_ram_on = cfg.low_ram_mode;
         let _ = out_tx.send(Message::RequestKeyframe).await;
         let _ = out_tx
@@ -305,22 +304,30 @@ impl ViewerRuntime {
 
         let last_decode_us = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let ui_decode_us = last_decode_us.clone();
-        // Coalesce high-DPI MouseMove events & forward UI input/decode timing to host
+        // Instant first-edge mouse dispatch + 500 Hz (2 ms) burst coalescing for zero input lag
         let ui_stop = disconnect.clone();
         let ui_out = out_tx.clone();
         let ui_task = tokio::spawn(async move {
             let mut pending_move: Option<(u16, u16)> = None;
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(4));
+            let mut last_move_sent = Instant::now() - Duration::from_secs(1);
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(2));
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     maybe_ev = ui_rx.recv() => {
                         match maybe_ev {
                             Some(UiStreamEvent::Input(InputEvent::MouseMove { x_norm, y_norm })) => {
-                                pending_move = Some((x_norm, y_norm));
+                                if last_move_sent.elapsed() >= Duration::from_millis(2) {
+                                    last_move_sent = Instant::now();
+                                    pending_move = None;
+                                    let _ = ui_out.try_send(Message::Input(InputEvent::MouseMove { x_norm, y_norm }));
+                                } else {
+                                    pending_move = Some((x_norm, y_norm));
+                                }
                             }
                             Some(UiStreamEvent::Input(other)) => {
                                 if let Some((mx, my)) = pending_move.take() {
+                                    last_move_sent = Instant::now();
                                     let _ = ui_out.try_send(Message::Input(InputEvent::MouseMove { x_norm: mx, y_norm: my }));
                                 }
                                 let _ = ui_out.try_send(Message::Input(other));
@@ -342,6 +349,7 @@ impl ViewerRuntime {
                             break;
                         }
                         if let Some((mx, my)) = pending_move.take() {
+                            last_move_sent = Instant::now();
                             let _ = ui_out.try_send(Message::Input(InputEvent::MouseMove { x_norm: mx, y_norm: my }));
                         }
                     }
@@ -361,12 +369,12 @@ impl ViewerRuntime {
             }
         });
 
-        // Ping heartbeat + live RTT measurement
+        // Ping heartbeat + live RTT measurement (500 ms cadence for snappy live ping readout)
         let ping_stop = disconnect.clone();
         let ping_out = out_tx.clone();
         let ping_origin = Instant::now();
         let ping_task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tick.tick().await;
                 if ping_stop.load(Ordering::Relaxed) {
@@ -761,12 +769,12 @@ impl ViewerRuntime {
                             }
                         }
                     });
-                    // Give LAN up to 450 ms first so same-Wi-Fi peers connect directly with <1 ms RTT
-                    for _ in 0..18 {
+                    // Give LAN up to 220 ms first (LAN UDP replies arrive in <3 ms) so WAN connects faster
+                    for _ in 0..11 {
                         if self.peers.lookup(code).is_some() {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     recv_task.abort();
                 }
@@ -994,12 +1002,7 @@ impl ViewerRuntime {
         target_fps: u8,
         max_width: u16,
     ) -> Result<(), String> {
-        let p = match preset.as_str() {
-            "ultra" => QualityPreset::Ultra,
-            "bandwidth" => QualityPreset::Bandwidth,
-            "low_latency" => QualityPreset::LowLatency,
-            _ => QualityPreset::Balanced,
-        };
+        let p = QualityPreset::parse_str(&preset);
         let guard = self.active.lock().await;
         let av = guard.as_ref().ok_or("No active session")?;
         av.out_tx

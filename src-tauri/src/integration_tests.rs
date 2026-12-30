@@ -96,8 +96,8 @@ fn real_screen_capture_and_codec_benchmark() {
         .expect("expected delta frame");
     let d_ms = d0.elapsed().as_secs_f64() * 1000.0;
     let d_bytes = Message::VideoFrame(delta).encode().unwrap().len();
-    // Test LowLatency preset + release buffer shrinkage + zero-copy capture speed
-    let mut ll = FrameEncoder::new(QualityPreset::LowLatency);
+    // Test Fast preset + release buffer shrinkage + zero-copy capture speed
+    let mut ll = FrameEncoder::new(QualityPreset::Fast);
     let t_ll = Instant::now();
     let f_ll = ll
         .encode_bgra(&delta_buf, fw, fh, None, true, cap_us)

@@ -52,10 +52,10 @@ pub struct AppConfig {
 }
 
 fn default_preset() -> String {
-    "low_latency".to_string()
+    "fast".to_string()
 }
 fn default_fps() -> u8 {
-    120
+    0
 }
 fn default_res_cap() -> u16 {
     0
@@ -154,7 +154,12 @@ impl AppConfig {
             let _ = cfg.save();
             return cfg;
         };
-        serde_json::from_str(&raw).unwrap_or_else(|_| Self::default())
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_else(|_| Self::default());
+        // Seamlessly migrate v1/v2/v3.0 preset identifiers to the 4 v3.1 plans
+        cfg.default_preset = lydesk_core::QualityPreset::parse_str(&cfg.default_preset)
+            .as_config_str()
+            .to_string();
+        cfg
     }
 
     pub fn save(&self) -> Result<(), String> {

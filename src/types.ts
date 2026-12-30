@@ -5,7 +5,7 @@ export interface RecentConnection {
   last_connected_ms: number;
 }
 
-export type StreamPreset = "low_latency" | "balanced" | "ultra" | "bandwidth";
+export type StreamPreset = "fastest" | "fast" | "balanced" | "high_quality";
 export type CaptureMode = "auto" | "gdi";
 export type PreferredCodec = "auto" | "lyd1";
 export type TargetFps = 0 | 30 | 60 | 90 | 120 | 144 | 240;

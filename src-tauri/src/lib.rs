@@ -203,8 +203,13 @@ async fn save_settings(
             cfg.reduced_motion = v;
         }
         if let Some(v) = patch.default_preset {
-            if matches!(v.as_str(), "ultra" | "balanced" | "low_latency" | "bandwidth") {
-                cfg.default_preset = v;
+            if matches!(
+                v.as_str(),
+                "fastest" | "fast" | "balanced" | "high_quality" | "ultra" | "low_latency" | "bandwidth"
+            ) {
+                cfg.default_preset = lydesk_core::QualityPreset::parse_str(&v)
+                    .as_config_str()
+                    .to_string();
             }
         }
         if let Some(v) = patch.default_fps {

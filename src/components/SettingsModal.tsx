@@ -205,7 +205,7 @@ export function SettingsModal({
         <aside className="settings-nav">
           <div className="settings-nav-head">
             <h2>Settings</h2>
-            <span>v3.0.0</span>
+            <span>v3.1.0</span>
           </div>
           <nav className="settings-nav-list">
             {tabs.map((item) => {
@@ -267,16 +267,16 @@ export function SettingsModal({
 
                 <div className="setting-row">
                   <div>
-                    <strong>Default stream profile</strong>
-                    <small>Applied automatically when starting new sessions</small>
+                    <strong>Default stream plan</strong>
+                    <small>Fastest (lowest ping), Fast (22 Mbps), Balanced (32 Mbps), High Quality (50 Mbps)</small>
                   </div>
                   <div className="segmented">
                     {(
                       [
-                        { id: "low_latency", label: "Fast" },
+                        { id: "fastest", label: "Fastest" },
+                        { id: "fast", label: "Fast" },
                         { id: "balanced", label: "Balanced" },
-                        { id: "ultra", label: "Ultra" },
-                        { id: "bandwidth", label: "Saver" },
+                        { id: "high_quality", label: "High Quality" },
                       ] as const
                     ).map((opt) => (
                       <button

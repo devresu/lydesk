@@ -204,7 +204,7 @@ impl FrameEncoder {
         let jpeg_q = self.last_jpeg_quality;
         // Decide whether full-frame parallel AVX2 BGRA strips or sparse dirty tiles are faster.
         let dirty_ratio = dirty_tiles.len() as f32 / total_tiles.max(1) as f32;
-        let strip_thresh = if self.preset == QualityPreset::LowLatency {
+        let strip_thresh = if matches!(self.preset, QualityPreset::Fastest | QualityPreset::Fast) {
             0.22
         } else {
             0.28
@@ -222,8 +222,8 @@ impl FrameEncoder {
                 FramePayload::Tiles(strips)
             }
         } else {
-            let fast_tile_mode =
-                dirty_tiles.len() >= 10 || self.preset == QualityPreset::LowLatency;
+            let fast_tile_mode = dirty_tiles.len() >= 10
+                || matches!(self.preset, QualityPreset::Fastest | QualityPreset::Fast);
             let encoded: Result<Vec<EncodedTile>, CodecError> = if dirty_tiles.len() >= 4 {
                 dirty_tiles
                     .par_iter()
@@ -267,13 +267,13 @@ impl FrameEncoder {
         let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
 
         // Steer adaptive JPEG quality to stay inside the target FPS encode budget.
-        // Higher quality floor (58) keeps text and motion crisp without low-RAM sacrifices.
+        // Higher quality floor (62) keeps text and motion crisp without low-RAM sacrifices.
         if self.adaptive {
             let target_q = self.preset.jpeg_quality();
             let high_thresh = (self.target_budget_us as u64 * 72 / 100) as u32;
             let low_thresh = (self.target_budget_us as u64 * 38 / 100) as u32;
-            if encode_us > high_thresh && self.last_jpeg_quality > 58 {
-                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(3).max(58);
+            if encode_us > high_thresh && self.last_jpeg_quality > 62 {
+                self.last_jpeg_quality = self.last_jpeg_quality.saturating_sub(3).max(62);
             } else if encode_us < low_thresh && self.last_jpeg_quality < target_q {
                 self.last_jpeg_quality = self.last_jpeg_quality.saturating_add(3).min(target_q);
             }
@@ -567,7 +567,7 @@ mod tests {
             px[2] = 9;
             px[3] = 255;
         }
-        let mut enc = FrameEncoder::new(QualityPreset::Ultra);
+        let mut enc = FrameEncoder::new(QualityPreset::HighQuality);
         let f1 = enc
             .encode_bgra(&frame, w as u16, h as u16, None, true, 500)
             .unwrap()

@@ -127,40 +127,53 @@ mod win_h264 {
 
     fn preset_bitrate_bps(preset: QualityPreset, w: u32, h: u32, fps: u32) -> u32 {
         let base_1080p60: f64 = match preset {
-            QualityPreset::Ultra => 34_000_000.0,
-            QualityPreset::Balanced => 20_000_000.0,
-            QualityPreset::LowLatency => 16_000_000.0,
-            QualityPreset::Bandwidth => 6_500_000.0,
+            QualityPreset::HighQuality => 50_000_000.0,
+            QualityPreset::Balanced => 32_000_000.0,
+            QualityPreset::Fast => 22_000_000.0,
+            QualityPreset::Fastest => 12_000_000.0,
         };
-        let px_ratio = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.35, 2.2);
-        let fps_ratio = ((fps as f64) / 60.0).clamp(0.65, 2.2).sqrt();
-        (base_1080p60 * px_ratio * fps_ratio).clamp(2_500_000.0, 55_000_000.0) as u32
+        let px_ratio = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.35, 2.5);
+        let fps_ratio = ((fps as f64) / 60.0).clamp(0.75, 2.4).sqrt();
+        (base_1080p60 * px_ratio * fps_ratio).clamp(3_500_000.0, 80_000_000.0) as u32
     }
 
     fn preset_quality_score(preset: QualityPreset) -> u32 {
         match preset {
-            QualityPreset::Ultra => 92,
-            QualityPreset::Balanced => 85,
-            QualityPreset::LowLatency => 82,
-            QualityPreset::Bandwidth => 68,
+            QualityPreset::HighQuality => 97,
+            QualityPreset::Balanced => 91,
+            QualityPreset::Fast => 84,
+            QualityPreset::Fastest => 76,
+        }
+    }
+
+    fn preset_quality_vs_speed(preset: QualityPreset) -> u32 {
+        match preset {
+            QualityPreset::Fastest => 10,
+            QualityPreset::Fast => 22,
+            QualityPreset::Balanced => 35,
+            QualityPreset::HighQuality => 55,
         }
     }
 
     fn effective_encoder_fps(target_fps: u8) -> u32 {
         if target_fps == 0 {
-            120
+            144
         } else {
             (target_fps as u32).clamp(30, 240)
         }
     }
 
     struct GpuColorConverter {
+        video_dev: ID3D11VideoDevice,
         video_ctx: ID3D11VideoContext,
         processor: ID3D11VideoProcessor,
-        _enumerator: ID3D11VideoProcessorEnumerator,
+        enumerator: ID3D11VideoProcessorEnumerator,
         gpu_bgra: ID3D11Texture2D,
         input_view: ID3D11VideoProcessorInputView,
+        ext_view_cache: Option<(usize, ID3D11VideoProcessorInputView)>,
         out_views: Vec<ID3D11VideoProcessorOutputView>,
+        in_w: u32,
+        in_h: u32,
         frame_idx: u32,
     }
 
@@ -169,16 +182,18 @@ mod win_h264 {
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
             gpu_nv12_ring: &[ID3D11Texture2D],
-            w: u32,
-            h: u32,
+            in_w: u32,
+            in_h: u32,
+            out_w: u32,
+            out_h: u32,
         ) -> Option<Self> {
             unsafe {
                 let video_dev: ID3D11VideoDevice = device.cast().ok()?;
                 let video_ctx: ID3D11VideoContext = context.cast().ok()?;
 
                 let bgra_desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
+                    Width: in_w,
+                    Height: in_h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -195,11 +210,11 @@ mod win_h264 {
                 let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-                    InputWidth: w,
-                    InputHeight: h,
+                    InputWidth: in_w,
+                    InputHeight: in_h,
                     OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-                    OutputWidth: w,
-                    OutputHeight: h,
+                    OutputWidth: out_w,
+                    OutputHeight: out_h,
                     Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
                 };
                 let enumerator = video_dev.CreateVideoProcessorEnumerator(&content_desc).ok()?;
@@ -264,14 +279,78 @@ mod win_h264 {
                 }
 
                 Some(Self {
+                    video_dev,
                     video_ctx,
                     processor,
-                    _enumerator: enumerator,
+                    enumerator,
                     gpu_bgra,
                     input_view,
+                    ext_view_cache: None,
                     out_views,
+                    in_w,
+                    in_h,
                     frame_idx: 0,
                 })
+            }
+        }
+
+        fn blt_external_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            out_idx: usize,
+        ) -> Result<(), String> {
+            unsafe {
+                let ptr_key = src_tex.as_raw() as usize;
+                let view = match self.ext_view_cache {
+                    Some((k, ref v)) if k == ptr_key => v.clone(),
+                    _ => {
+                        let in_res: ID3D11Resource = src_tex
+                            .cast()
+                            .map_err(|e| format!("Cast external GPU tex failed: {e}"))?;
+                        let mut in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                            FourCC: 0,
+                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                            ..zeroed()
+                        };
+                        in_desc.Anonymous.Texture2D.MipSlice = 0;
+                        in_desc.Anonymous.Texture2D.ArraySlice = 0;
+                        let mut iv: Option<ID3D11VideoProcessorInputView> = None;
+                        self.video_dev
+                            .CreateVideoProcessorInputView(
+                                &in_res,
+                                &self.enumerator,
+                                &in_desc,
+                                Some(&mut iv),
+                            )
+                            .map_err(|e| format!("CreateVideoProcessorInputView(ext) failed: {e}"))?;
+                        let iv = iv.ok_or("null external input view")?;
+                        self.ext_view_cache = Some((ptr_key, iv.clone()));
+                        iv
+                    }
+                };
+                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: TRUE,
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: std::ptr::null_mut(),
+                    pInputSurface: ManuallyDrop::new(Some(view)),
+                    ppFutureSurfaces: std::ptr::null_mut(),
+                    ppPastSurfacesRight: std::ptr::null_mut(),
+                    pInputSurfaceRight: ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: std::ptr::null_mut(),
+                };
+                let blt_res = self.video_ctx.VideoProcessorBlt(
+                    &self.processor,
+                    &self.out_views[out_idx],
+                    self.frame_idx,
+                    std::slice::from_ref(&stream),
+                );
+                let _ = ManuallyDrop::into_inner(stream.pInputSurface);
+                let _ = ManuallyDrop::into_inner(stream.pInputSurfaceRight);
+                self.frame_idx = self.frame_idx.wrapping_add(1);
+                blt_res.map_err(|e| format!("VideoProcessorBlt(ext) failed: {e}"))
             }
         }
     }
@@ -285,45 +364,59 @@ mod win_h264 {
         gpu_vp: Option<GpuColorConverter>,
         nv12_scratch: Vec<u8>,
         cursor: usize,
+        using_shared_device: bool,
     }
 
     impl D3dNv12Pool {
-        fn new(w: u32, h: u32) -> Result<Self, String> {
+        fn new(
+            shared: Option<(ID3D11Device, ID3D11DeviceContext)>,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+        ) -> Result<Self, String> {
             unsafe {
-                let levels = [D3D_FEATURE_LEVEL_11_0];
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                let mut res = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                );
-                if res.is_err() {
-                    res = D3D11CreateDevice(
+                let (device, context, using_shared_device) = if let Some((dev, ctx)) = shared {
+                    if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                    (dev, ctx, true)
+                } else {
+                    let levels = [D3D_FEATURE_LEVEL_11_0];
+                    let mut device: Option<ID3D11Device> = None;
+                    let mut context: Option<ID3D11DeviceContext> = None;
+                    let mut res = D3D11CreateDevice(
                         None,
                         D3D_DRIVER_TYPE_HARDWARE,
                         HMODULE::default(),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         Some(&levels),
                         D3D11_SDK_VERSION,
                         Some(&mut device),
                         None,
                         Some(&mut context),
                     );
-                }
-                res.map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
-                let device = device.ok_or("D3D11CreateDevice returned null device")?;
-                let context = context.ok_or("D3D11CreateDevice returned null context")?;
-
-                if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-                    let _ = mt.SetMultithreadProtected(true);
-                }
+                    if res.is_err() {
+                        res = D3D11CreateDevice(
+                            None,
+                            D3D_DRIVER_TYPE_HARDWARE,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            Some(&levels),
+                            D3D11_SDK_VERSION,
+                            Some(&mut device),
+                            None,
+                            Some(&mut context),
+                        );
+                    }
+                    res.map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+                    let device = device.ok_or("D3D11CreateDevice returned null device")?;
+                    let context = context.ok_or("D3D11CreateDevice returned null context")?;
+                    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                    (device, context, false)
+                };
 
                 let mut reset_token = 0u32;
                 let mut manager: Option<IMFDXGIDeviceManager> = None;
@@ -335,8 +428,8 @@ mod win_h264 {
                     .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice failed: {e}"))?;
 
                 let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
+                    Width: dst_w,
+                    Height: dst_h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_NV12,
@@ -354,8 +447,8 @@ mod win_h264 {
 
                 // Prefer D3D11_BIND_RENDER_TARGET so hardware ID3D11VideoProcessor can convert BGRA->NV12 on GPU
                 let mut gpu_desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
+                    Width: dst_w,
+                    Height: dst_h,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_NV12,
@@ -381,7 +474,15 @@ mod win_h264 {
                 }
 
                 let gpu_vp = if gpu_desc.BindFlags != 0 {
-                    GpuColorConverter::try_new(&device, &context, &gpu_ring, w, h)
+                    GpuColorConverter::try_new(
+                        &device,
+                        &context,
+                        &gpu_ring,
+                        src_w,
+                        src_h,
+                        dst_w,
+                        dst_h,
+                    )
                 } else {
                     None
                 };
@@ -395,6 +496,7 @@ mod win_h264 {
                     gpu_vp,
                     nv12_scratch: Vec::new(),
                     cursor: 0,
+                    using_shared_device,
                 })
             }
         }
@@ -403,7 +505,42 @@ mod win_h264 {
             self._manager.as_raw() as usize
         }
 
-        fn upload_bgra_to_sample(&mut self, bgra: &[u8], w: usize, h: usize) -> Result<IMFSample, String> {
+        fn supports_zero_copy_gpu_input(&self) -> bool {
+            self.using_shared_device && self.gpu_vp.is_some()
+        }
+
+        fn upload_gpu_texture_to_sample(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            dst_w: usize,
+            dst_h: usize,
+        ) -> Result<IMFSample, String> {
+            let idx = self.cursor;
+            self.cursor = (self.cursor + 1) % self.gpu_ring.len();
+            let vp = self
+                .gpu_vp
+                .as_mut()
+                .ok_or("GPU VideoProcessor unavailable for zero-copy texture")?;
+            vp.blt_external_texture(src_tex, idx)?;
+            let gpu_tex = &self.gpu_ring[idx];
+            unsafe {
+                let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, gpu_tex, 0, false)
+                    .map_err(|e| format!("MFCreateDXGISurfaceBuffer failed: {e}"))?;
+                let _ = buf.SetCurrentLength((dst_w * dst_h * 3 / 2) as u32);
+                let sample = MFCreateSample().map_err(|e| format!("MFCreateSample failed: {e}"))?;
+                sample
+                    .AddBuffer(&buf)
+                    .map_err(|e| format!("IMFSample::AddBuffer failed: {e}"))?;
+                Ok(sample)
+            }
+        }
+
+        fn upload_bgra_to_sample(
+            &mut self,
+            bgra: &[u8],
+            w: usize,
+            h: usize,
+        ) -> Result<IMFSample, String> {
             unsafe {
                 let idx = self.cursor;
                 self.cursor = (self.cursor + 1) % self.gpu_ring.len();
@@ -411,38 +548,40 @@ mod win_h264 {
 
                 let mut converted_on_gpu = false;
                 if let Some(ref mut vp) = self.gpu_vp {
-                    self.context.UpdateSubresource(
-                        &vp.gpu_bgra,
-                        0,
-                        None,
-                        bgra.as_ptr() as *const c_void,
-                        (w * 4) as u32,
-                        0,
-                    );
-                    let stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                        Enable: TRUE,
-                        OutputIndex: 0,
-                        InputFrameOrField: 0,
-                        PastFrames: 0,
-                        FutureFrames: 0,
-                        ppPastSurfaces: std::ptr::null_mut(),
-                        pInputSurface: ManuallyDrop::new(Some(vp.input_view.clone())),
-                        ppFutureSurfaces: std::ptr::null_mut(),
-                        ppPastSurfacesRight: std::ptr::null_mut(),
-                        pInputSurfaceRight: ManuallyDrop::new(None),
-                        ppFutureSurfacesRight: std::ptr::null_mut(),
-                    };
-                    let blt_res = vp.video_ctx.VideoProcessorBlt(
-                        &vp.processor,
-                        &vp.out_views[idx],
-                        vp.frame_idx,
-                        std::slice::from_ref(&stream),
-                    );
-                    let _ = ManuallyDrop::into_inner(stream.pInputSurface);
-                    let _ = ManuallyDrop::into_inner(stream.pInputSurfaceRight);
-                    vp.frame_idx = vp.frame_idx.wrapping_add(1);
-                    if blt_res.is_ok() {
-                        converted_on_gpu = true;
+                    if vp.in_w as usize == w && vp.in_h as usize == h {
+                        self.context.UpdateSubresource(
+                            &vp.gpu_bgra,
+                            0,
+                            None,
+                            bgra.as_ptr() as *const c_void,
+                            (w * 4) as u32,
+                            0,
+                        );
+                        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: TRUE,
+                            OutputIndex: 0,
+                            InputFrameOrField: 0,
+                            PastFrames: 0,
+                            FutureFrames: 0,
+                            ppPastSurfaces: std::ptr::null_mut(),
+                            pInputSurface: ManuallyDrop::new(Some(vp.input_view.clone())),
+                            ppFutureSurfaces: std::ptr::null_mut(),
+                            ppPastSurfacesRight: std::ptr::null_mut(),
+                            pInputSurfaceRight: ManuallyDrop::new(None),
+                            ppFutureSurfacesRight: std::ptr::null_mut(),
+                        };
+                        let blt_res = vp.video_ctx.VideoProcessorBlt(
+                            &vp.processor,
+                            &vp.out_views[idx],
+                            vp.frame_idx,
+                            std::slice::from_ref(&stream),
+                        );
+                        let _ = ManuallyDrop::into_inner(stream.pInputSurface);
+                        let _ = ManuallyDrop::into_inner(stream.pInputSurfaceRight);
+                        vp.frame_idx = vp.frame_idx.wrapping_add(1);
+                        if blt_res.is_ok() {
+                            converted_on_gpu = true;
+                        }
                     }
                 }
 
@@ -499,6 +638,8 @@ mod win_h264 {
         is_hardware: bool,
         backend_name: String,
         pending_need_input: usize,
+        src_width: u32,
+        src_height: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -512,6 +653,9 @@ mod win_h264 {
 
     impl ActiveMft {
         fn create(
+            shared_d3d: Option<(ID3D11Device, ID3D11DeviceContext)>,
+            src_w: u32,
+            src_h: u32,
             w: u32,
             h: u32,
             preset: QualityPreset,
@@ -520,23 +664,58 @@ mod win_h264 {
             let fps = effective_encoder_fps(target_fps);
             let bitrate = preset_bitrate_bps(preset, w, h, fps);
             let quality = preset_quality_score(preset);
+            let qvs = preset_quality_vs_speed(preset);
 
             // 1) Try hardware MFTs first (Intel QuickSync, NVIDIA NVENC, AMD AMF)
             let hw_candidates = enumerate_h264_mfts(true);
             for (activate, friendly) in hw_candidates {
-                // First try D3D11 NV12 GPU surface path (required by strict Intel QSV/NVENC/AMF drivers)
-                match Self::init_candidate(&activate, &friendly, true, true, w, h, fps, bitrate, quality) {
+                // First try D3D11 NV12 GPU surface path (sharing DXGI's D3D11 device when present!)
+                match Self::init_candidate(
+                    &activate,
+                    &friendly,
+                    true,
+                    true,
+                    shared_d3d.clone(),
+                    src_w,
+                    src_h,
+                    w,
+                    h,
+                    fps,
+                    bitrate,
+                    quality,
+                    qvs,
+                ) {
                     Ok(enc) => {
-                        info!("LyDesk H.264 encoder active (D3D11 HW): {} ({w}x{h} @ {fps}fps, {:.1} Mbps)",
-                            enc.backend_name, bitrate as f64 / 1_000_000.0);
+                        let zc = enc.supports_zero_copy_gpu();
+                        info!(
+                            "LyDesk H.264 encoder active (D3D11 HW, zero_copy={zc}): {} ({src_w}x{src_h}->{w}x{h} @ {fps}fps, {:.1} Mbps)",
+                            enc.backend_name,
+                            bitrate as f64 / 1_000_000.0
+                        );
                         return Ok(enc);
                     }
                     Err(e_d3d) => {
-                        // Retry hardware MFT with CPU memory buffers (some HW MFTs prefer CPU buffers)
-                        match Self::init_candidate(&activate, &friendly, true, false, w, h, fps, bitrate, quality) {
+                        match Self::init_candidate(
+                            &activate,
+                            &friendly,
+                            true,
+                            false,
+                            None,
+                            src_w,
+                            src_h,
+                            w,
+                            h,
+                            fps,
+                            bitrate,
+                            quality,
+                            qvs,
+                        ) {
                             Ok(enc) => {
-                                info!("LyDesk H.264 encoder active (HW): {} ({w}x{h} @ {fps}fps, {:.1} Mbps)",
-                                    enc.backend_name, bitrate as f64 / 1_000_000.0);
+                                info!(
+                                    "LyDesk H.264 encoder active (HW): {} ({w}x{h} @ {fps}fps, {:.1} Mbps)",
+                                    enc.backend_name,
+                                    bitrate as f64 / 1_000_000.0
+                                );
                                 return Ok(enc);
                             }
                             Err(e_cpu) => {
@@ -551,10 +730,27 @@ mod win_h264 {
             let sw_candidates = enumerate_h264_mfts(false);
             let mut last_err = "No Media Foundation H.264 encoder found".to_string();
             for (activate, friendly) in sw_candidates {
-                match Self::init_candidate(&activate, &friendly, false, false, w, h, fps, bitrate, quality) {
+                match Self::init_candidate(
+                    &activate,
+                    &friendly,
+                    false,
+                    false,
+                    None,
+                    src_w,
+                    src_h,
+                    w,
+                    h,
+                    fps,
+                    bitrate,
+                    quality,
+                    qvs,
+                ) {
                     Ok(enc) => {
-                        info!("LyDesk H.264 encoder active (SW): {} ({w}x{h} @ {fps}fps, {:.1} Mbps)",
-                            enc.backend_name, bitrate as f64 / 1_000_000.0);
+                        info!(
+                            "LyDesk H.264 encoder active (SW): {} ({w}x{h} @ {fps}fps, {:.1} Mbps)",
+                            enc.backend_name,
+                            bitrate as f64 / 1_000_000.0
+                        );
                         return Ok(enc);
                     }
                     Err(e) => {
@@ -573,11 +769,15 @@ mod win_h264 {
             friendly: &str,
             is_hardware: bool,
             use_d3d: bool,
+            shared_d3d: Option<(ID3D11Device, ID3D11DeviceContext)>,
+            src_w: u32,
+            src_h: u32,
             w: u32,
             h: u32,
             fps: u32,
             bitrate_bps: u32,
             quality: u32,
+            quality_vs_speed: u32,
         ) -> Result<Self, String> {
             unsafe {
                 let mft: IMFTransform = activate
@@ -612,7 +812,7 @@ mod win_h264 {
                     != 0;
 
                 let d3d_pool = if is_hardware && use_d3d && d3d_aware {
-                    let pool = D3dNv12Pool::new(w, h)?;
+                    let pool = D3dNv12Pool::new(shared_d3d, src_w, src_h, w, h)?;
                     mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, pool.manager_raw())
                         .map_err(|e| format!("MFT_MESSAGE_SET_D3D_MANAGER failed: {e}"))?;
                     Some(pool)
@@ -631,7 +831,7 @@ mod win_h264 {
 
                 let codec_api = mft.cast::<ICodecAPI>().ok();
                 if let Some(ref api) = codec_api {
-                    configure_codec_api(api, bitrate_bps, quality);
+                    configure_codec_api(api, bitrate_bps, quality, quality_vs_speed);
                 }
 
                 // Output type (H.264) MUST be set before input type (NV12) in Media Foundation
@@ -687,7 +887,7 @@ mod win_h264 {
 
                 // Re-apply ICodecAPI settings after types are negotiated (some drivers reset on SetOutputType)
                 if let Some(ref api) = codec_api {
-                    configure_codec_api(api, bitrate_bps, quality);
+                    configure_codec_api(api, bitrate_bps, quality, quality_vs_speed);
                 }
 
                 let out_info = mft
@@ -714,6 +914,8 @@ mod win_h264 {
                     is_hardware,
                     backend_name: short_label,
                     pending_need_input: 0,
+                    src_width: src_w,
+                    src_height: src_h,
                     width: w,
                     height: h,
                     fps,
@@ -725,6 +927,29 @@ mod win_h264 {
                     need_initial_keyframe: true,
                 })
             }
+        }
+
+        fn supports_zero_copy_gpu(&self) -> bool {
+            self.d3d_pool
+                .as_ref()
+                .map(|p| p.supports_zero_copy_gpu_input())
+                .unwrap_or(false)
+        }
+
+        fn build_gpu_input_sample(&mut self, src_tex: &ID3D11Texture2D) -> Result<IMFSample, String> {
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let pool = self
+                .d3d_pool
+                .as_mut()
+                .ok_or("D3D11 pool unavailable for GPU input")?;
+            let sample = pool.upload_gpu_texture_to_sample(src_tex, w, h)?;
+            unsafe {
+                let _ = sample.SetSampleTime(self.sample_time_100ns);
+                let _ = sample.SetSampleDuration(self.sample_dur_100ns);
+                self.sample_time_100ns += self.sample_dur_100ns;
+            }
+            Ok(sample)
         }
 
         fn build_input_sample(&mut self, bgra: &[u8]) -> Result<IMFSample, String> {
@@ -762,9 +987,27 @@ mod win_h264 {
             Ok(sample)
         }
 
+        fn encode_gpu_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            force_keyframe: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            let sample = self.build_gpu_input_sample(src_tex)?;
+            self.encode_sample(&sample, force_keyframe)
+        }
+
         fn encode_frame(
             &mut self,
             bgra: &[u8],
+            force_keyframe: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            let sample = self.build_input_sample(bgra)?;
+            self.encode_sample(&sample, force_keyframe)
+        }
+
+        fn encode_sample(
+            &mut self,
+            sample: &IMFSample,
             force_keyframe: bool,
         ) -> Result<Option<(Vec<u8>, bool)>, String> {
             let want_key = force_keyframe || self.need_initial_keyframe;
@@ -777,11 +1020,10 @@ mod win_h264 {
                 }
             }
 
-            let sample = self.build_input_sample(bgra)?;
             let raw_out = if self.event_gen.is_some() {
-                self.encode_async(&sample)?
+                self.encode_async(sample)?
             } else {
-                self.encode_sync(&sample)?
+                self.encode_sync(sample)?
             };
 
             let Some((mut bytes, clean_point)) = raw_out else {
@@ -1018,7 +1260,12 @@ mod win_h264 {
         }
     }
 
-    fn configure_codec_api(api: &ICodecAPI, bitrate_bps: u32, quality: u32) {
+    fn configure_codec_api(
+        api: &ICodecAPI,
+        bitrate_bps: u32,
+        quality: u32,
+        quality_vs_speed: u32,
+    ) {
         unsafe {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
@@ -1034,10 +1281,13 @@ mod win_h264 {
                 &CODECAPI_AVEncCommonMeanBitRate,
                 &VARIANT::from(bitrate_bps),
             );
-            let max_br = (bitrate_bps as u64 * 3 / 2).min(60_000_000) as u32;
+            let max_br = (bitrate_bps as u64 * 8 / 5).min(85_000_000) as u32;
             let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_br));
             let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(30u32));
+            let _ = api.SetValue(
+                &CODECAPI_AVEncCommonQualityVsSpeed,
+                &VARIANT::from(quality_vs_speed),
+            );
             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
         }
     }
@@ -1332,9 +1582,11 @@ mod win_h264 {
     }
 
     /// High-level Windows Media Foundation H.264 encoder with automatic GPU MFT selection,
-    /// dynamic resolution/bitrate reinit, fast idle skip, and Annex-B SPS/PPS enforcement.
+    /// zero-copy shared D3D11 DXGI->VideoProcessor->MFT pipeline, dynamic resolution/bitrate reinit,
+    /// fast idle skip, and Annex-B SPS/PPS enforcement.
     pub struct MfH264Encoder {
         com_owned: bool,
+        shared_d3d: Option<(ID3D11Device, ID3D11DeviceContext)>,
         active: Option<ActiveMft>,
         prev_bgra: Vec<u8>,
         scaled_bgra: Vec<u8>,
@@ -1349,7 +1601,19 @@ mod win_h264 {
     }
 
     impl MfH264Encoder {
+        #[cfg(test)]
         pub fn new(
+            width: u16,
+            height: u16,
+            preset: QualityPreset,
+            target_fps: u8,
+            max_width: u16,
+        ) -> Result<Self, String> {
+            Self::new_with_d3d11(None, width, height, preset, target_fps, max_width)
+        }
+
+        pub fn new_with_d3d11(
+            shared_d3d: Option<(ID3D11Device, ID3D11DeviceContext)>,
             width: u16,
             height: u16,
             preset: QualityPreset,
@@ -1373,8 +1637,18 @@ mod win_h264 {
                 return Err(e);
             }
 
-            let (dw, dh) = compute_even_target(width as usize, height as usize, max_width);
-            let active = match ActiveMft::create(dw as u32, dh as u32, preset, target_fps) {
+            let sw = (width as u32).max(64);
+            let sh = (height as u32).max(64);
+            let (dw, dh) = compute_even_target(sw as usize, sh as usize, max_width);
+            let active = match ActiveMft::create(
+                shared_d3d.clone(),
+                sw,
+                sh,
+                dw as u32,
+                dh as u32,
+                preset,
+                target_fps,
+            ) {
                 Ok(a) => a,
                 Err(e) => {
                     if com_owned {
@@ -1388,6 +1662,7 @@ mod win_h264 {
 
             Ok(Self {
                 com_owned,
+                shared_d3d,
                 active: Some(active),
                 prev_bgra: Vec::new(),
                 scaled_bgra: Vec::new(),
@@ -1411,6 +1686,22 @@ mod win_h264 {
             self.is_hardware
         }
 
+        pub fn supports_zero_copy_gpu(&self) -> bool {
+            self.active
+                .as_ref()
+                .map(|a| a.supports_zero_copy_gpu())
+                .unwrap_or(false)
+        }
+
+        pub fn set_shared_d3d11(&mut self, shared: Option<(ID3D11Device, ID3D11DeviceContext)>) {
+            let old_ptr = self.shared_d3d.as_ref().map(|(d, _)| d.as_raw() as usize);
+            let new_ptr = shared.as_ref().map(|(d, _)| d.as_raw() as usize);
+            if old_ptr != new_ptr {
+                self.shared_d3d = shared;
+                self.active = None;
+            }
+        }
+
         #[cfg(test)]
         pub fn uses_gpu_color_conv(&self) -> bool {
             self.active
@@ -1432,11 +1723,11 @@ mod win_h264 {
                     let new_fps = effective_encoder_fps(target_fps);
                     let new_br = preset_bitrate_bps(preset, act.width, act.height, new_fps);
                     let new_q = preset_quality_score(preset);
+                    let new_qvs = preset_quality_vs_speed(preset);
                     if new_fps != act.fps {
-                        // Force clean re-init on next frame so framerate/VBV matches
                         self.active = None;
                     } else if let Some(ref api) = act.codec_api {
-                        configure_codec_api(api, new_br, new_q);
+                        configure_codec_api(api, new_br, new_q, new_qvs);
                         act.bitrate_bps = new_br;
                         act.need_initial_keyframe = true;
                     }
@@ -1455,10 +1746,78 @@ mod win_h264 {
 
         pub fn release_buffers(&mut self) {
             self.active = None;
+            self.shared_d3d = None;
             self.prev_bgra = Vec::new();
             self.scaled_bgra = Vec::new();
             self.prev_w = 0;
             self.prev_h = 0;
+        }
+
+        /// Zero-copy GPU-to-GPU encode directly from a shared DXGI `ID3D11Texture2D` (BGRA).
+        /// Performs GPU hardware scaling + BT.709 NV12 conversion + H.264 encode with 0 CPU pixel copies!
+        pub fn encode_d3d11_texture(
+            &mut self,
+            src_tex: &ID3D11Texture2D,
+            src_w: u16,
+            src_h: u16,
+            force_keyframe: bool,
+            capture_us: u32,
+        ) -> Result<Option<EncodedFrame>, String> {
+            let sw = src_w as usize;
+            let sh = src_h as usize;
+            if sw < 64 || sh < 64 {
+                return Err(format!("Invalid GPU texture dimensions {sw}x{sh}"));
+            }
+            let t0 = Instant::now();
+            let (dw, dh) = compute_even_target(sw, sh, self.max_width);
+
+            let need_recreate = match self.active {
+                Some(ref act) => {
+                    act.src_width as usize != sw
+                        || act.src_height as usize != sh
+                        || act.width as usize != dw
+                        || act.height as usize != dh
+                        || !act.supports_zero_copy_gpu()
+                }
+                None => true,
+            };
+            if need_recreate {
+                self.active = None;
+                let fresh = ActiveMft::create(
+                    self.shared_d3d.clone(),
+                    sw as u32,
+                    sh as u32,
+                    dw as u32,
+                    dh as u32,
+                    self.preset,
+                    self.target_fps,
+                )?;
+                self.backend_name = fresh.backend_name.clone();
+                self.is_hardware = fresh.is_hardware;
+                self.active = Some(fresh);
+            }
+
+            let act = self.active.as_mut().ok_or("H.264 MFT not initialized")?;
+            let encoded = act.encode_gpu_texture(src_tex, force_keyframe || need_recreate)?;
+
+            let Some((annex_b, is_key)) = encoded else {
+                return Ok(None);
+            };
+
+            self.frame_id = self.frame_id.wrapping_add(1);
+            let encode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+
+            Ok(Some(EncodedFrame {
+                frame_id: self.frame_id,
+                width: dw as u16,
+                height: dh as u16,
+                src_width: src_w,
+                src_height: src_h,
+                is_keyframe: is_key,
+                capture_us,
+                encode_us,
+                payload: FramePayload::H264AnnexB(annex_b),
+            }))
         }
 
         pub fn encode_bgra(
@@ -1517,7 +1876,15 @@ mod win_h264 {
             };
             if need_recreate {
                 self.active = None;
-                let fresh = ActiveMft::create(dw as u32, dh as u32, self.preset, self.target_fps)?;
+                let fresh = ActiveMft::create(
+                    self.shared_d3d.clone(),
+                    dw as u32,
+                    dh as u32,
+                    dw as u32,
+                    dh as u32,
+                    self.preset,
+                    self.target_fps,
+                )?;
                 self.backend_name = fresh.backend_name.clone();
                 self.is_hardware = fresh.is_hardware;
                 self.active = Some(fresh);
@@ -1706,6 +2073,95 @@ mod win_h264 {
                 avg_ms,
                 avg_kb,
                 avg_kb * 8.0 * 60.0 / 1000.0
+            );
+        }
+
+        #[test]
+        fn mf_h264_zero_copy_gpu_texture_benchmark() {
+            let w = 1920u32;
+            let h = 1080u32;
+            let (dev, ctx, tex) = unsafe {
+                let levels = [D3D_FEATURE_LEVEL_11_0];
+                let mut dev: Option<ID3D11Device> = None;
+                let mut ctx: Option<ID3D11DeviceContext> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+                .expect("create shared D3D11 video device");
+                let dev = dev.unwrap();
+                let ctx = ctx.unwrap();
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: 0,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                dev.CreateTexture2D(&desc, None, Some(&mut tex))
+                    .expect("create GPU BGRA texture");
+                (dev, ctx, tex.unwrap())
+            };
+
+            let mut enc = MfH264Encoder::new_with_d3d11(
+                Some((dev, ctx)),
+                w as u16,
+                h as u16,
+                QualityPreset::Fast,
+                144,
+                0,
+            )
+            .expect("zero-copy GPU H.264 encoder init");
+            assert!(
+                enc.supports_zero_copy_gpu(),
+                "Expected zero-copy GPU VideoProcessor path on shared D3D11 device"
+            );
+
+            let mut total_us = 0u64;
+            let mut total_bytes = 0usize;
+            let mut emitted = 0usize;
+            for f in 0..60usize {
+                if let Some(frame) = enc
+                    .encode_d3d11_texture(&tex, w as u16, h as u16, f == 0, 100)
+                    .expect("zero-copy GPU encode failed")
+                {
+                    let FramePayload::H264AnnexB(ref bytes) = frame.payload else {
+                        panic!("expected H264AnnexB");
+                    };
+                    if f == 0 {
+                        assert!(has_nal_type(bytes, 7) && has_nal_type(bytes, 8) && has_nal_type(bytes, 5));
+                    }
+                    total_us += frame.encode_us as u64;
+                    total_bytes += bytes.len();
+                    emitted += 1;
+                }
+            }
+            assert!(emitted >= 55);
+            let avg_ms = (total_us as f64 / emitted as f64) / 1000.0;
+            let fps_ceiling = 1000.0 / avg_ms.max(0.01);
+            println!(
+                "ZERO-COPY GPU->GPU 1920x1080 ({} frames via {}): avg encode = {:.2} ms (~{:.0} FPS ceiling), avg frame = {:.1} KB",
+                emitted,
+                enc.backend_name(),
+                avg_ms,
+                fps_ceiling,
+                (total_bytes as f64 / emitted as f64) / 1024.0
             );
         }
     }

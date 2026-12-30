@@ -4,24 +4,45 @@
 //! When a strict firewall or symmetric NAT blocks direct UDP, Iroh automatically stays connected through
 //! its TLS/HTTPS port-443 relays and keeps trying to upgrade to direct P2P in the background.
 
-use iroh::endpoint::{presets, Connection, IdleTimeout, QuicTransportConfig, VarInt};
+use iroh::endpoint::{
+    presets, AckFrequencyConfig, Connection, IdleTimeout, MtuDiscoveryConfig,
+    QuicTransportConfig, VarInt,
+};
 use iroh::{Endpoint, EndpointAddr};
+use noq_proto::congestion::Bbr3Config;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{Join, AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, Join};
 
 pub const LYDESK_ALPN: &[u8] = b"lydesk/1";
 
 pub type P2pBiStream = Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>;
 
-/// Creates a tuned Iroh endpoint with default n0 public relays + NAT portmapper enabled.
+/// Creates a BBRv3 + low-ACK-delay tuned Iroh QUIC endpoint with NAT portmapper and
+/// automatic port-443 HTTPS relay fallback for minimum ping and maximum sustained FPS.
 pub async fn bind_p2p_endpoint() -> Result<Endpoint, String> {
-    let mut cfg_builder = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
-        .stream_receive_window(VarInt::from_u32(16 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(32 * 1024 * 1024))
-        .send_window(32 * 1024 * 1024);
+    let mut ack_cfg = AckFrequencyConfig::default();
+    ack_cfg
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(2)));
 
-    if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(25)) {
+    let mut cfg_builder = QuicTransportConfig::builder()
+        // Google BBRv3 keeps ping flat (no Cubic bufferbloat) & maintains high FPS under loss
+        .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        // Fast ACK turnaround (2 ms vs 25 ms default) cuts QUIC RTT & jitter dramatically
+        .ack_frequency_config(Some(ack_cfg))
+        // Realistic initial RTT (20 ms vs 333 ms default) accelerates ramp-up & loss recovery
+        .initial_rtt(Duration::from_millis(20))
+        // Aggressive 2 s keepalive keeps NAT pinholes open so sessions stay on P2P Direct
+        .keep_alive_interval(Duration::from_secs(2))
+        // Path MTU discovery up to ~1452-byte packets lowers packets-per-second overhead
+        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
+        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .send_window(64 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+
+    if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(30)) {
         cfg_builder = cfg_builder.max_idle_timeout(Some(idle));
     }
 

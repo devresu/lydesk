@@ -39,8 +39,8 @@ const DEFAULT_CONFIG: PublicConfig = {
   enable_upnp: false,
   theme: "dark",
   reduced_motion: false,
-  default_preset: "low_latency",
-  default_fps: 120,
+  default_preset: "fast",
+  default_fps: 0,
   resolution_cap: 0,
   capture_mode: "auto",
   preferred_codec: "auto",
@@ -392,7 +392,7 @@ export default function App() {
               Update v{updateInfo.latest_version}
             </button>
           ) : (
-            <span>v3.0.0</span>
+            <span>v3.1.0</span>
           )}
         </div>
       </footer>

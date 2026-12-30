@@ -1,5 +1,6 @@
 use crate::capture::{
-    enumerate_monitors, is_process_elevated, HighResTimerGuard, ScreenCapturer,
+    boost_capture_thread_priority, enumerate_monitors, is_process_elevated, DxgiGpuFrame,
+    HighResTimerGuard, ScreenCapturer,
 };
 use crate::clipboard;
 use crate::config::{received_files_dir, AppConfig};
@@ -1088,12 +1089,7 @@ impl HostRuntime {
             cfg_snapshot.default_fps.clamp(15, 240)
         };
         let init_cap = cfg_snapshot.resolution_cap;
-        let init_preset = match cfg_snapshot.default_preset.as_str() {
-            "ultra" => QualityPreset::Ultra,
-            "bandwidth" => QualityPreset::Bandwidth,
-            "low_latency" => QualityPreset::LowLatency,
-            _ => QualityPreset::Balanced,
-        };
+        let init_preset = QualityPreset::parse_str(&cfg_snapshot.default_preset);
         let low_ram_on = cfg_snapshot.low_ram_mode;
 
         // Shared capture control state
@@ -1125,8 +1121,9 @@ impl HostRuntime {
         std::thread::Builder::new()
             .name("lydesk-capture".into())
             .spawn(move || {
-                // Lock Windows timer resolution to 1 ms so high-FPS sleeps stay rock-solid
+                // Lock Windows timer resolution to 1 ms & boost capture thread priority for flat high FPS
                 let _timer_guard = HighResTimerGuard::acquire();
+                boost_capture_thread_priority();
                 let initial_mon = monitors[0].clone();
                 let mut capturer = ScreenCapturer::new_with_mode(initial_mon.clone(), force_gdi);
                 let mut active_idx = initial_mon.index;
@@ -1140,11 +1137,13 @@ impl HostRuntime {
                 };
                 encoder.set_target_budget_us(init_budget_us);
 
-                // Initialize Windows Hardware GPU H.264 MFT if viewer supports WebCodecs H.264
+                // Initialize Windows Hardware GPU H.264 MFT sharing DXGI's D3D11 device for ZERO-COPY GPU->GPU encode!
                 let mut h264_enc: Option<crate::h264::MfH264Encoder> = None;
                 let mut active_codec_label = init_codec_label.to_string();
                 if !cap_h264_disabled.load(Ordering::Acquire) {
-                    match crate::h264::MfH264Encoder::new(
+                    let shared_d3d = capturer.shared_d3d11();
+                    match crate::h264::MfH264Encoder::new_with_d3d11(
+                        shared_d3d,
                         initial_mon.width,
                         initial_mon.height,
                         init_preset,
@@ -1152,7 +1151,11 @@ impl HostRuntime {
                         init_cap,
                     ) {
                         Ok(enc) => {
-                            let label = enc.backend_name().to_string();
+                            let label = if enc.supports_zero_copy_gpu() {
+                                format!("{} · Zero-Copy", enc.backend_name())
+                            } else {
+                                enc.backend_name().to_string()
+                            };
                             if label != active_codec_label {
                                 active_codec_label = label.clone();
                                 let _ = cap_out_tx.try_send(Message::CodecChanged {
@@ -1213,6 +1216,7 @@ impl HostRuntime {
                             capturer.set_monitor(m.clone());
                             encoder.force_reset();
                             if let Some(ref mut h) = h264_enc {
+                                h.set_shared_d3d11(capturer.shared_d3d11());
                                 h.force_reset();
                             }
                             active_idx = req_idx;
@@ -1276,17 +1280,17 @@ impl HostRuntime {
                         }
                     }
 
-                    // RTT-adaptive BDP credit window (4..=24 unacked frames):
+                    // RTT-adaptive BDP credit window (4..=32 unacked frames):
                     // Unrestricted buffers saturate cross-country high-RTT and 144/240 Hz links smoothly.
                     let rtt_secs =
                         (cap_rtt_us.load(Ordering::Relaxed).max(2_000) as f32) / 1_000_000.0;
-                    let max_inflight = ((eff_fps * rtt_secs * 1.6).ceil() as u32).clamp(4, 24);
+                    let max_inflight = ((eff_fps * rtt_secs * 1.8).ceil() as u32).clamp(4, 32);
                     let inflight_now = cap_inflight.load(Ordering::Acquire);
                     if inflight_now >= max_inflight {
                         let stalled = cap_last_ack
                             .blocking_lock()
                             .elapsed()
-                            > Duration::from_millis(600);
+                            > Duration::from_millis(500);
                         if !stalled {
                             std::thread::sleep(Duration::from_millis(1));
                             continue;
@@ -1297,114 +1301,167 @@ impl HostRuntime {
 
                     let wait_ms = if capturer.active_backend() == "DXGI" {
                         if uncapped {
-                            2
+                            1
                         } else {
-                            (frame_interval.as_millis() as u32).clamp(1, 8)
+                            (frame_interval.as_millis() as u32).clamp(1, 6)
                         }
                     } else {
                         0
                     };
                     let force = cap_kf.swap(false, Ordering::SeqCst);
 
-                    match capturer.capture_frame_ex(wait_ms, force) {
-                        Ok(Some(captured)) => {
-                            let encoded_opt = if let Some(ref mut h264) = h264_enc {
-                                match h264.encode_bgra(
-                                    captured.bgra,
-                                    captured.width,
-                                    captured.height,
-                                    captured.dirty_rects.as_deref(),
-                                    force,
-                                    captured.capture_us,
-                                ) {
-                                    Ok(opt) => {
-                                        if h264.backend_name() != active_codec_label {
-                                            active_codec_label = h264.backend_name().to_string();
-                                            let _ = cap_out_tx.try_send(Message::CodecChanged {
-                                                codec_name: active_codec_label.clone(),
-                                            });
+                    // Fast zero-copy GPU-to-GPU path when DXGI + shared D3D11 H.264 GPU MFT are active!
+                    let mut encoded_opt: Option<lydesk_core::EncodedFrame> = None;
+                    let mut handled_gpu = false;
+
+                    if let Some(ref mut h264) = h264_enc {
+                        h264.set_shared_d3d11(capturer.shared_d3d11());
+                        if h264.supports_zero_copy_gpu() {
+                            match capturer.capture_dxgi_gpu_frame(wait_ms, force) {
+                                DxgiGpuFrame::Texture {
+                                    tex,
+                                    width,
+                                    height,
+                                    capture_us,
+                                } => {
+                                    handled_gpu = true;
+                                    match h264.encode_d3d11_texture(
+                                        &tex,
+                                        width,
+                                        height,
+                                        force,
+                                        capture_us,
+                                    ) {
+                                        Ok(opt) => {
+                                            let label = format!("{} · Zero-Copy", h264.backend_name());
+                                            if label != active_codec_label {
+                                                active_codec_label = label.clone();
+                                                let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                                    codec_name: label,
+                                                });
+                                            }
+                                            encoded_opt = opt;
                                         }
-                                        opt
-                                    }
-                                    Err(e) => {
-                                        warn!("H.264 runtime encode error ({e}); switching seamlessly to LYD1 Hybrid");
-                                        if let Some(mut old) = h264_enc.take() {
-                                            old.release_buffers();
+                                        Err(e) => {
+                                            warn!("Zero-copy GPU H.264 error ({e}); falling back to CPU/LYD1");
+                                            handled_gpu = false;
                                         }
-                                        cap_h264_disabled.store(true, Ordering::SeqCst);
-                                        encoder.force_reset();
-                                        active_codec_label = "LYD1 Hybrid (LZ4+JPEG)".to_string();
-                                        let _ = cap_out_tx.try_send(Message::CodecChanged {
-                                            codec_name: active_codec_label.clone(),
-                                        });
-                                        encoder
-                                            .encode_bgra(
-                                                captured.bgra,
-                                                captured.width,
-                                                captured.height,
-                                                None,
-                                                true,
-                                                captured.capture_us,
-                                            )
-                                            .ok()
-                                            .flatten()
                                     }
                                 }
-                            } else {
-                                encoder
-                                    .encode_bgra(
+                                DxgiGpuFrame::Unchanged => {
+                                    handled_gpu = true;
+                                    if force {
+                                        cap_kf.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                DxgiGpuFrame::FallbackToCpu => {
+                                    handled_gpu = false;
+                                }
+                            }
+                        }
+                    }
+
+                    if !handled_gpu {
+                        match capturer.capture_frame_ex(wait_ms, force) {
+                            Ok(Some(captured)) => {
+                                encoded_opt = if let Some(ref mut h264) = h264_enc {
+                                    match h264.encode_bgra(
                                         captured.bgra,
                                         captured.width,
                                         captured.height,
                                         captured.dirty_rects.as_deref(),
                                         force,
                                         captured.capture_us,
-                                    )
-                                    .ok()
-                                    .flatten()
-                            };
-
-                            if let Some(encoded) = encoded_opt {
-                                // Ordered FIFO delta queue (never silently overwrites a delta tile or P-frame!):
-                                // - Full/IDR keyframe safely clears older queued frames for instant catch-up.
-                                // - Rare overflow past 24 drops queue and immediately forces a healing keyframe.
-                                const MAX_FRAME_QUEUE: usize = 24;
-                                let is_key = encoded.is_keyframe;
-                                {
-                                    let mut q = cap_queue.blocking_lock();
-                                    if is_key {
-                                        let dropped = q.len() as u32;
-                                        q.clear();
-                                        if dropped > 0 {
-                                            let _ = cap_inflight.try_update(
-                                                Ordering::AcqRel,
-                                                Ordering::Acquire,
-                                                |v| Some(v.saturating_sub(dropped)),
-                                            );
+                                    ) {
+                                        Ok(opt) => {
+                                            if h264.backend_name() != active_codec_label {
+                                                active_codec_label = h264.backend_name().to_string();
+                                                let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                                    codec_name: active_codec_label.clone(),
+                                                });
+                                            }
+                                            opt
                                         }
-                                        q.push_back(Message::VideoFrame(encoded));
-                                        cap_inflight.fetch_add(1, Ordering::AcqRel);
-                                    } else if q.len() >= MAX_FRAME_QUEUE {
-                                        q.clear();
-                                        cap_inflight.store(0, Ordering::Release);
-                                        cap_kf.store(true, Ordering::SeqCst);
-                                    } else {
-                                        q.push_back(Message::VideoFrame(encoded));
-                                        cap_inflight.fetch_add(1, Ordering::AcqRel);
+                                        Err(e) => {
+                                            warn!("H.264 runtime encode error ({e}); switching seamlessly to LYD1 Hybrid");
+                                            if let Some(mut old) = h264_enc.take() {
+                                                old.release_buffers();
+                                            }
+                                            cap_h264_disabled.store(true, Ordering::SeqCst);
+                                            encoder.force_reset();
+                                            active_codec_label = "LYD1 Hybrid (LZ4+JPEG)".to_string();
+                                            let _ = cap_out_tx.try_send(Message::CodecChanged {
+                                                codec_name: active_codec_label.clone(),
+                                            });
+                                            encoder
+                                                .encode_bgra(
+                                                    captured.bgra,
+                                                    captured.width,
+                                                    captured.height,
+                                                    None,
+                                                    true,
+                                                    captured.capture_us,
+                                                )
+                                                .ok()
+                                                .flatten()
+                                        }
                                     }
+                                } else {
+                                    encoder
+                                        .encode_bgra(
+                                            captured.bgra,
+                                            captured.width,
+                                            captured.height,
+                                            captured.dirty_rects.as_deref(),
+                                            force,
+                                            captured.capture_us,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                };
+                            }
+                            Ok(None) => {
+                                if force {
+                                    cap_kf.store(true, Ordering::SeqCst);
                                 }
-                                cap_notify.notify_one();
+                            }
+                            Err(e) => {
+                                warn!("Capture error: {e}");
+                                std::thread::sleep(Duration::from_millis(60));
                             }
                         }
-                        Ok(None) => {
-                            if force {
+                    }
+
+                    if let Some(encoded) = encoded_opt {
+                        // Ordered FIFO delta queue (never silently overwrites a delta tile or P-frame!):
+                        // - Full/IDR keyframe safely clears older queued frames for instant catch-up.
+                        // - Rare overflow past 24 drops queue and immediately forces a healing keyframe.
+                        const MAX_FRAME_QUEUE: usize = 24;
+                        let is_key = encoded.is_keyframe;
+                        {
+                            let mut q = cap_queue.blocking_lock();
+                            if is_key {
+                                let dropped = q.len() as u32;
+                                q.clear();
+                                if dropped > 0 {
+                                    let _ = cap_inflight.try_update(
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                        |v| Some(v.saturating_sub(dropped)),
+                                    );
+                                }
+                                q.push_back(Message::VideoFrame(encoded));
+                                cap_inflight.fetch_add(1, Ordering::AcqRel);
+                            } else if q.len() >= MAX_FRAME_QUEUE {
+                                q.clear();
+                                cap_inflight.store(0, Ordering::Release);
                                 cap_kf.store(true, Ordering::SeqCst);
+                            } else {
+                                q.push_back(Message::VideoFrame(encoded));
+                                cap_inflight.fetch_add(1, Ordering::AcqRel);
                             }
                         }
-                        Err(e) => {
-                            warn!("Capture error: {e}");
-                            std::thread::sleep(Duration::from_millis(60));
-                        }
+                        cap_notify.notify_one();
                     }
 
                     if uncapped {
@@ -1440,17 +1497,31 @@ impl HostRuntime {
                 }
                 let mut sent_any = false;
 
-                // 1) One control message (permissions, clipboard, cursor shape, disconnect, pong)
-                if let Ok(msg) = out_rx.try_recv() {
+                // 1) Drain ALL high-priority control messages first (Pong, cursor shapes, permissions)
+                //    so ping replies NEVER wait behind a video keyframe!
+                let mut ctrl_count = 0usize;
+                while ctrl_count < 16 {
+                    let Ok(msg) = out_rx.try_recv() else { break };
                     let is_disc = matches!(msg, Message::Disconnect { .. });
                     if writer.send(&msg).await.is_err() || is_disc {
+                        wr_stop.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    sent_any = true;
+                    ctrl_count += 1;
+                }
+
+                // 2) Latest coalesced cursor position (tiny ~16 B packet — always feels 0 ms instant!)
+                let pending_cur = wr_cursor.lock().await.take();
+                if let Some(cur_msg) = pending_cur {
+                    if writer.send(&cur_msg).await.is_err() {
                         wr_stop.store(true, Ordering::SeqCst);
                         break;
                     }
                     sent_any = true;
                 }
 
-                // 2) Next ordered video frame (FIFO — preserves every delta tile!)
+                // 3) Next ordered video frame (FIFO — preserves every delta tile / P-frame!)
                 let pending_frame = wr_queue.lock().await.pop_front();
                 if let Some(frame_msg) = pending_frame {
                     if let Message::VideoFrame(ref vf) = frame_msg {
@@ -1461,16 +1532,6 @@ impl HostRuntime {
                         q.push_back((vf.frame_id, Instant::now()));
                     }
                     if writer.send(&frame_msg).await.is_err() {
-                        wr_stop.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    sent_any = true;
-                }
-
-                // 3) Latest coalesced cursor position
-                let pending_cur = wr_cursor.lock().await.take();
-                if let Some(cur_msg) = pending_cur {
-                    if writer.send(&cur_msg).await.is_err() {
                         wr_stop.store(true, Ordering::SeqCst);
                         break;
                     }
